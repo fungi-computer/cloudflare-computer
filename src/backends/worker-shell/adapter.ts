@@ -13,6 +13,9 @@
 // across exec calls; nothing prevents a fresh adapter per exec
 // either.
 
+import { Buffer } from "node:buffer";
+import type { IFileSystem } from "just-bash";
+
 import type {
   GrepOptions,
   MkdirOptions,
@@ -52,10 +55,8 @@ export interface WorkspaceFs {
   symlink(target: string, path: string): Promise<void>;
 }
 
-// Matches the subset of just-bash's IFileSystem the adapter
-// implements. Kept structural so the package compiles without
-// resolving just-bash's type entry — the Worker entry point ships
-// the real binding to Bash.
+// Stat and directory results match just-bash structurally; its
+// maintained IFileSystem type owns the write encoding options.
 interface FsStat {
   isFile: boolean;
   isDirectory: boolean;
@@ -148,12 +149,20 @@ export class WorkspaceFsAdapter {
 
   // --- Writes ------------------------------------------------------
 
-  async writeFile(path: string, content: string | Uint8Array, _options?: unknown): Promise<void> {
+  async writeFile(
+    path: string,
+    content: string | Uint8Array,
+    options?: Parameters<IFileSystem["writeFile"]>[2],
+  ): Promise<void> {
     if (isDevNull(path)) return;
-    await this.#fs.writeFile(path, content);
+    await this.#fs.writeFile(path, fileBytes(content, options));
   }
 
-  async appendFile(path: string, content: string | Uint8Array, _options?: unknown): Promise<void> {
+  async appendFile(
+    path: string,
+    content: string | Uint8Array,
+    options?: Parameters<IFileSystem["appendFile"]>[2],
+  ): Promise<void> {
     if (isDevNull(path)) return;
     let existing: Uint8Array;
     try {
@@ -163,7 +172,7 @@ export class WorkspaceFsAdapter {
       if ((err as { code?: string }).code !== "ENOENT") throw err;
       existing = new Uint8Array(0);
     }
-    const addition = typeof content === "string" ? new TextEncoder().encode(content) : content;
+    const addition = fileBytes(content, options);
     const out = new Uint8Array(existing.byteLength + addition.byteLength);
     out.set(existing, 0);
     out.set(addition, existing.byteLength);
@@ -258,6 +267,16 @@ export class WorkspaceFsAdapter {
     await this.#fs.stat(path);
     return normalizePath(path);
   }
+}
+
+function fileBytes(
+  content: string | Uint8Array,
+  options: Parameters<IFileSystem["writeFile"]>[2],
+): Uint8Array {
+  // Shell redirects pass byte-shaped strings with encoding "binary".
+  // Decode that representation before the Workspace's UTF-8 string boundary.
+  const encoding = typeof options === "string" ? options : options?.encoding;
+  return typeof content === "string" ? Buffer.from(content, encoding) : content;
 }
 
 function missingPath(path: string): Error & { code: string; path: string } {

@@ -42,6 +42,8 @@ which-typed-array 1.1.24 for 1.1.22).
 
 Fork changes to behavior:
 
+- Worker-shell writes: `WorkspaceFsAdapter` honors just-bash's write and
+  append encodings, preserving binary command output through redirects.
 - Worker-shell state: `ShellWorker` reports the shell's final `cwd` and
   environment as a `state` event before `exit`; the runtime wire, the event
   codecs and `WorkspaceRuntimeResult.state` carry it, and the type surface
