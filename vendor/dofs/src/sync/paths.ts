@@ -1,3 +1,4 @@
+import { canonicalizePath } from "../path.js";
 import { ROOT_INODE } from "../schema/index.js";
 import type { Database } from "../storage.js";
 
@@ -43,4 +44,25 @@ export function pathsOf(db: Database, inode: number): string[] {
     paths.push(parent === "/" ? `/${name}` : `${parent}/${name}`);
   }
   return paths;
+}
+
+// Whether a parent of `path` is a symlink (Botanical local change). Sync
+// entries name real paths, so a path through a link is not the entry it
+// names: its own location no longer exists on this side.
+export function parentIsSymlink(db: Database, path: string): boolean {
+  const { parts } = canonicalizePath(path);
+  let inode = ROOT_INODE;
+  for (const name of parts.slice(0, -1)) {
+    const child = db.one<{ inode: number; type: "file" | "dir" | "symlink" }>(
+      `SELECT n.inode AS inode, n.type AS type
+         FROM vfs_dirents d JOIN vfs_nodes n ON n.inode = d.child_inode
+        WHERE d.parent_inode = ? AND d.name = ?`,
+      inode,
+      name,
+    );
+    if (child === undefined || child.type === "file") return false;
+    if (child.type === "symlink") return true;
+    inode = child.inode;
+  }
+  return false;
 }

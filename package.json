@@ -1,6 +1,6 @@
 {
   "name": "@fungi.computer/cloudflare-computer",
-  "version": "0.2.1-fungi.5",
+  "version": "0.2.1-fungi.7",
   "author": "Levi <levi@technomancy.dev>",
   "description": "Fork of Cloudflare Computer 0.2.1 (@cloudflare/computer) with persisted worker-shell state",
   "license": "MIT",
@@ -108,7 +108,7 @@
   },
   "dependencies": {
     "acorn": "8.18.0",
-    "@fungi.computer/capnweb": "0.12.0-fungi.0",
+    "@fungi.computer/capnweb": "0.12.0-fungi.1",
     "just-bash": "3.4.2"
   },
   "peerDependencies": {

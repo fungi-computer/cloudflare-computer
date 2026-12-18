@@ -55,3 +55,10 @@ Fork changes to behavior:
   keeps each read's and each cancel's reader in a local, so cancelling a
   handle while a read is pending no longer releases a reader the settled
   read already cleared (`TypeError` reading `releaseLock`).
+- Sync through links: `vendor/dofs/src/sync/{paths,changes,apply}.ts` never
+  apply a change through a symlink parent on the receiving side (a delete
+  there is skipped; a write replaces only the link) and never offer a path
+  under a sender's own link as a live file, matching the Cordyceps copy
+  (`packages/cordyceps/upstream/PROVENANCE.md`). `test/sync-links.test.mjs`.
+- Container readiness retries replace only a generation that has never been healthy.
+  A failed reconnect preserves the running generation for owner recovery.

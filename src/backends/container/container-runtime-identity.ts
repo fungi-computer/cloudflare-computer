@@ -6,6 +6,7 @@
 
 export interface ContainerRuntimeIdentity {
   id: string;
+  healthy: boolean;
 }
 
 interface RuntimeIdentityStorage {
@@ -23,10 +24,14 @@ export class CurrentContainerRuntimeIdentity {
     return (await this.storage.get<ContainerRuntimeIdentity>(STORAGE_KEY)) ?? null;
   }
 
-  async markStarted(): Promise<ContainerRuntimeIdentity> {
-    const runtime = { id: crypto.randomUUID() };
+  async markStarted(healthy = false): Promise<ContainerRuntimeIdentity> {
+    const runtime = { id: crypto.randomUUID(), healthy };
     await this.storage.put(STORAGE_KEY, runtime);
     return runtime;
+  }
+
+  async markHealthy(runtime: ContainerRuntimeIdentity): Promise<void> {
+    if (runtime.healthy === false) await this.storage.put(STORAGE_KEY, { ...runtime, healthy: true });
   }
 
   async clear(runtime: ContainerRuntimeIdentity): Promise<void> {

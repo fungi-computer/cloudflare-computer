@@ -28,6 +28,7 @@ interface ContainerLifecycleState {
   // time so a late-resolving old monitor can detect that it has
   // been superseded.
   currentGeneration: number;
+  transition: Promise<void>;
   // The generation whose monitor is expected to terminate — set
   // by destroyContainerExpectingExit just before the destroy call.
   // The monitor handler reads this and, if it matches its own
@@ -53,6 +54,7 @@ export function getContainerLifecycle(ctx: DurableObjectState): ContainerLifecyc
     state = {
       exit: null,
       currentGeneration: 0,
+      transition: Promise.resolve(),
       expectedExitGeneration: null,
       currentMonitorSettled: null,
     };

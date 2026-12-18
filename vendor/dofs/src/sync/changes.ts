@@ -1,5 +1,6 @@
 import { resolveInode } from "../fs/resolve.js";
 import { canonicalizePath } from "../path.js";
+import { parentIsSymlink } from "./paths.js";
 import type { Database } from "../storage.js";
 
 // Record a tombstone for a deleted path so the next push to the
@@ -51,7 +52,11 @@ export type ChangeEntry =
 // resolve it themselves after applying the symlink entry.
 export function materialiseChange(db: Database, path: string): ChangeEntry | null {
   const canonical = canonicalizePath(path).path;
-  const live = resolveInode(db, canonical, { followSymlinks: false });
+  // A path through a symlink names the link's target, not this path:
+  // offering it would send the target's file under a name it no longer has.
+  const live = parentIsSymlink(db, canonical)
+    ? null
+    : resolveInode(db, canonical, { followSymlinks: false });
   if (live !== null) {
     // Read the rev stamped on this inode. Used as the per-entry
     // cursor on the sync wire; coalesceChanges yields entries in

@@ -103,6 +103,7 @@ export function isWorkspaceTransportFailure(error: unknown): boolean {
   for (let depth = 0; depth < 8 && current !== undefined && current !== null; depth++) {
     if (current instanceof WorkspaceTransportError) return true;
     if (current instanceof Error) {
+      if (current.name === "ComputerUnresponsiveError") return false;
       // .name survives a Workers RPC structured-clone hop even
       // when the subclass identity does not, so cross-DO callers
       // still classify a WorkspaceTransportError correctly.
@@ -133,7 +134,7 @@ export function isWorkspaceTransportFailure(error: unknown): boolean {
 export function isWorkspacePreDispatchTransportFailure(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 8 && current !== undefined && current !== null; depth++) {
-    if (!(current instanceof Error)) return false;
+    if (!(current instanceof Error) || current.name === "ComputerUnresponsiveError") return false;
     if (
       current instanceof WorkspacePreDispatchTransportError ||
       current.name === "WorkspacePreDispatchTransportError"

@@ -67,6 +67,19 @@ export interface ContainerHostHolder {
   getWorkspaceContainer(): IWorkspaceContainerAPI | Promise<IWorkspaceContainerAPI>;
 }
 
+/** A reconnect failed. Only the owner can choose to discard unsaved work. */
+class ComputerUnresponsiveError extends Error {
+  readonly code = "computer_unresponsive";
+  override readonly name = "ComputerUnresponsiveError";
+
+  constructor(readonly runtimeId: string, cause: unknown) {
+    super(
+      "The running Computer stopped responding. Try again or ask the owner to restart it. Unsaved files may be lost on restart.",
+      { cause },
+    );
+  }
+}
+
 export interface CloudflareContainerBackendOptions {
   // Resolves the container host to drive on each connect(). Called
   // anew per dial so a pool-backed factory can re-pick. Returning
@@ -109,11 +122,11 @@ export interface CloudflareContainerBackendOptions {
   // timers warm. Default 20_000ms. Set 0 to disable.
   heartbeatIntervalMs?: number;
 
-  // Number of forced restart attempts after startup readiness
+  // Number of cold launch retries after startup readiness
   // fails. The first attempt runs host.start() then probes computerd;
   // each restart attempt runs host.restart() then probes computerd
   // again. Defaults to 1 (one restart after the initial start).
-  // Set 0 to disable restart on failed readiness.
+  // Set 0 to disable retries. Reconnects never restart a running guest.
   restartAttempts?: number;
 
   // Per-probe timeout for the startup health probe. Defaults to
@@ -203,7 +216,11 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
     // dial against a previously-dead container loses the
     // attribution — which is the right semantics; the prior exit
     // is only interesting if the new attempt fails too.
-    const priorExit = await host.exitInfo().catch(() => null);
+    // If the host cannot establish that this is a cold start, preserve it.
+    const { healthy, exit: priorExit } = await host.status().catch(() => ({
+      healthy: true,
+      exit: null,
+    }));
 
     const env = {
       PORT: String(this.#options.containerPort),
@@ -248,7 +265,7 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
     // the upgrade can arrive before the POST resolves.
     this.#armUpgrade();
 
-    runtimeId = await this.#readyWithRestarts(host, env, deadline, priorExit, runtimeId);
+    runtimeId = await this.#readyWithRestarts(host, env, deadline, priorExit, runtimeId, healthy);
     await this.#postConnect(host, deadline);
     const ws = await this.#waitForUpgrade(deadline);
 
@@ -407,8 +424,9 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
     deadline: number,
     priorExit: { exitedAt: number; reason: string } | null,
     initialRuntimeId: string,
+    reconnecting: boolean,
   ): Promise<string> {
-    const maxAttempts = this.#options.restartAttempts + 1;
+    const maxAttempts = reconnecting ? 1 : this.#options.restartAttempts + 1;
     // Split the remaining time across attempts so a failing
     // first attempt doesn't starve the restart-retry. Floor at
     // 250ms so a near-deadline last attempt still has room to
@@ -430,11 +448,14 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
           return false;
         },
       );
-      if (ok) return runtimeId;
+      if (ok) {
+        await host.markHealthy(runtimeId);
+        return runtimeId;
+      }
 
       if (attempt < maxAttempts) {
         try {
-          ({ runtimeId } = await host.restart(env, this.#egress.mode === "direct"));
+          ({ runtimeId } = await host.restart(env, this.#egress.mode === "direct", runtimeId));
           restarts++;
         } catch (error) {
           this.#rejectUpgrade?.(error);
@@ -454,6 +475,12 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
 
     this.#rejectUpgrade?.(new Error("computerd never became healthy"));
     this.#clearUpgrade();
+    if (reconnecting) {
+      // Only a live generation is frozen. A real exit still lets Workspace reconnect.
+      const current = await host.status().catch(() => null);
+      if (!current || (current.running && current.runtimeId === runtimeId && current.healthy))
+        throw new ComputerUnresponsiveError(runtimeId, lastError);
+    }
     throw new WorkspaceTransportError(
       this.#formatStageError("health", {
         attempt,

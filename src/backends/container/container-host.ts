@@ -25,11 +25,9 @@ import {
   containerExitInfo,
   destroyContainerExpectingExit,
   installContainerMonitor,
+  getContainerLifecycle,
 } from "./container-lifecycle.js";
-import {
-  type ContainerRuntimeIdentity,
-  CurrentContainerRuntimeIdentity,
-} from "./container-runtime-identity.js";
+import { CurrentContainerRuntimeIdentity } from "./container-runtime-identity.js";
 
 export type { ContainerExitInfo } from "./container-lifecycle.js";
 
@@ -72,27 +70,23 @@ export interface IWorkspaceContainerAPI {
   // container for same-isolate callers and advanced integrations.
   port(port: number): Fetcher;
 
-  // Force a fresh container generation when startup readiness
-  // never opens or a lease-time health check has declared the
-  // current generation dead. Implementation: destroy() the
-  // container, then start({ env }). Callers bound the number of
-  // restart attempts — this method does no looping of its own.
-  restart(env: Record<string, string>, enableInternet: boolean): Promise<ContainerRuntimeInfo>;
+  markHealthy(runtimeId: string): Promise<void>;
+
+  // Retry only the named generation, and only before it has answered health.
+  restart(env: Record<string, string>, enableInternet: boolean, runtimeId: string): Promise<ContainerRuntimeInfo>;
 
   // Coarse diagnostic state. The `running` flag reports whether
   // the platform still has a container instance attached; it does
   // not prove that computerd is listening or responsive. Use
-  // probeComputerdHealth for readiness; use status() only for logs and
-  // tracing. `exit` is populated from the in-memory monitor()
+  // probeComputerdHealth for readiness. Preserve any attached runtime
+  // on probe failure. `exit` is populated from the in-memory monitor()
   // signal when the most recent container generation exited; it
   // resets on the next successful start().
-  status(): Promise<{ running: boolean; exit: ContainerExitInfo | null }>;
+  status(): Promise<{ running: boolean; healthy: boolean; runtimeId: string | null; exit: ContainerExitInfo | null }>;
 
   // Snapshot of the last container exit reason observed through
   // monitor(). Null while the current generation is alive (or
-  // before any container has been started). Used by the backend
-  // pre-flight check in connect() to attribute readiness failures
-  // to the prior generation's exit when one is available.
+  // before any container has been started).
   exitInfo(): Promise<ContainerExitInfo | null>;
 }
 
@@ -115,66 +109,101 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
     this.#runtimeIdentity = new CurrentContainerRuntimeIdentity(ctx.storage);
   }
 
-  async start(env: Record<string, string>, enableInternet: boolean) {
-    // If a prior generation has died, commit to a fresh one: the
-    // destroy clears any platform-side carcass, and the start that
-    // follows is unconditional. We cannot rely on
-    // this.#container.running to flip to false synchronously after
-    // destroy resolves, so guarding the start against it would let
-    // a stale-running flag skip the re-launch entirely.
-    const priorExit = containerExitInfo(this.#ctx);
-    let runtime: ContainerRuntimeIdentity;
-    if (priorExit !== null) {
-      try {
-        await destroyContainerExpectingExit(this.#ctx, this.#container);
-      } catch {
-        // best-effort — the next start() will surface any real
-        // platform-side failure.
-      }
-      runtime = await this.#launch(env, enableInternet);
-    } else if (!this.#container.running) {
-      runtime = await this.#launch(env, enableInternet);
-    } else {
-      // A Durable Object incarnation can be reconstructed while its
-      // container stays alive. Reuse the durable runtime id rather
-      // than treating the new WebSocket as a new process.
-      runtime = (await this.#runtimeIdentity.get()) ?? (await this.#runtimeIdentity.markStarted());
+  // Dials have separate RPC targets but share one generation. Serialize its
+  // transitions, never its health probes, so a late retry sees a health write.
+  async #transition<T>(run: () => Promise<T>): Promise<T> {
+    const state = getContainerLifecycle(this.#ctx);
+    const previous = state.transition;
+    let release!: () => void;
+    state.transition = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    try {
+      return await run();
+    } finally {
+      release();
     }
+  }
+
+  start(env: Record<string, string>, enableInternet: boolean) {
+    return this.#transition(() => this.#start(env, enableInternet));
+  }
+
+  async #start(env: Record<string, string>, enableInternet: boolean) {
+    const exit = containerExitInfo(this.#ctx);
+    if (!this.#container.running || exit !== null) {
+      // An exited generation may still be attached when running lags.
+      if (exit !== null) await destroyContainerExpectingExit(this.#ctx, this.#container);
+      return this.#launch(env, enableInternet);
+    }
+    const runtime =
+      (await this.#runtimeIdentity.get()) ?? (await this.#runtimeIdentity.markStarted(true));
     installContainerMonitor(this.#ctx, this.#container, () => this.#runtimeIdentity.clear(runtime));
     return { runtimeId: runtime.id };
   }
 
-  async restart(env: Record<string, string>, enableInternet: boolean) {
-    // destroy() resolves once the platform has torn down the
-    // attached container. A subsequent start() launches a fresh
-    // generation — ports re-bind, the computerd daemon comes up clean.
-    // destroyContainerExpectingExit flips the lifecycle flag so
-    // the monitor handler logs the exit as intentional.
-    try {
-      await destroyContainerExpectingExit(this.#ctx, this.#container);
-    } catch {
-      // tolerate a flaky destroy — start() below will either
-      // succeed against a fresh generation or surface its own
-      // failure.
-    }
-    const runtime = await this.#launch(env, enableInternet);
-    installContainerMonitor(this.#ctx, this.#container, () => this.#runtimeIdentity.clear(runtime));
-    return { runtimeId: runtime.id };
+  markHealthy(runtimeId: string) {
+    return this.#transition(() => this.#markHealthy(runtimeId));
+  }
+
+  async #markHealthy(runtimeId: string) {
+    const runtime = await this.#runtimeIdentity.get();
+    const state = getContainerLifecycle(this.#ctx);
+    if (runtime?.id !== runtimeId || state.expectedExitGeneration === state.currentGeneration)
+      throw new WorkspaceTransportError("Computer changed during startup");
+    await this.#runtimeIdentity.markHealthy(runtime);
+  }
+
+  async discardForRestart(runtimeId: string): Promise<boolean> {
+    return this.#transition(() => this.#discard(runtimeId, false));
+  }
+
+  async #discard(runtimeId: string, coldOnly: boolean) {
+    const state = getContainerLifecycle(this.#ctx);
+    const runtime = await this.#runtimeIdentity.get();
+    if (
+      !this.#container.running || runtime?.id !== runtimeId ||
+      (coldOnly && runtime.healthy !== false) ||
+      state.expectedExitGeneration === state.currentGeneration
+    ) return false;
+    // A reconstructed object has no monitor yet. Observe the actual exit
+    // before allowing another start, even if running still reads true.
+    if (!state.currentMonitorSettled)
+      installContainerMonitor(this.#ctx, this.#container, () => this.#runtimeIdentity.clear(runtime));
+    await destroyContainerExpectingExit(this.#ctx, this.#container);
+    return true;
+  }
+
+  async restart(env: Record<string, string>, enableInternet: boolean, runtimeId: string) {
+    return this.#transition(async () => {
+      if (!(await this.#discard(runtimeId, true)))
+        throw new WorkspaceTransportError("Computer changed during startup", { stage: "restart" });
+      return this.#launch(env, enableInternet);
+    });
   }
 
   async #launch(env: Record<string, string>, enableInternet: boolean) {
     const runtime = await this.#runtimeIdentity.markStarted();
     try {
       this.#container.start({ enableInternet, env });
-      return runtime;
+      installContainerMonitor(this.#ctx, this.#container, () => this.#runtimeIdentity.clear(runtime));
+      return { runtimeId: runtime.id };
     } catch (error) {
       await this.#runtimeIdentity.clear(runtime);
       throw error;
     }
   }
 
-  async status() {
-    return { running: this.#container.running, exit: containerExitInfo(this.#ctx) };
+  status() {
+    return this.#transition(() => this.#status());
+  }
+
+  async #status() {
+    const exit = containerExitInfo(this.#ctx);
+    if (!this.#container.running || exit)
+      return { running: false, healthy: false, runtimeId: null, exit };
+    // A guest from before health tracking may already hold unsaved edits.
+    const runtime = (await this.#runtimeIdentity.get()) ?? (await this.#runtimeIdentity.markStarted(true));
+    return { running: true, healthy: runtime.healthy !== false, runtimeId: runtime.id, exit };
   }
 
   async exitInfo(): Promise<ContainerExitInfo | null> {

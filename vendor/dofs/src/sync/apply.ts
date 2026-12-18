@@ -12,6 +12,7 @@ import type { Database } from "../storage.js";
 import { stageBlob } from "./blobs.js";
 import type { ChangeEntry } from "./changes.js";
 import { computeManifestHash } from "./manifests.js";
+import { parentIsSymlink } from "./paths.js";
 import { recordUpstreamOrigin } from "./origin.js";
 import { currentRev } from "./watermarks.js";
 
@@ -157,6 +158,26 @@ function removeInodeTreeAtPath(db: Database, path: string, inode: number, type: 
   }
 }
 
+// A peer's entry names a real path. Where a parent of it is a symlink on
+// this side (Botanical local change), the entry is never applied through
+// the link: a delete has nothing of its own to remove, and a write means
+// the peer holds a real folder there, so only the link is replaced.
+function throughSymlink(db: Database, entry: ChangeEntry): "skip" | "apply" {
+  if (!parentIsSymlink(db, entry.path)) return "apply";
+  if (entry.kind === "delete") return "skip";
+  const { parts } = canonicalizePath(entry.path);
+  for (let i = 1; i < parts.length; i++) {
+    const parent = `/${parts.slice(0, i).join("/")}`;
+    const node = resolveInode(db, parent, { followSymlinks: false });
+    if (node === null) break;
+    if (node.type !== "symlink") continue;
+    removeInodeTreeAtPath(db, parent, node.inode, node.type);
+    break;
+  }
+  mkdir(db, `/${parts.slice(0, -1).join("/")}`, { mode: 0o755, recursive: true }, () => entry.mtime);
+  return "apply";
+}
+
 function direntForPath(
   db: Database,
   path: string,
@@ -262,6 +283,10 @@ export async function applyChanges(
       });
       continue;
     }
+    if (throughSymlink(db, entry) === "skip") {
+      applied++;
+      continue;
+    }
     const bytes = applyEntry(db, entry, objects, options);
     applied++;
     bytesInBatch += bytes;
@@ -315,6 +340,10 @@ export function applyChangesSync(
         op: entry.kind === "delete" ? "delete" : "write",
         reason: "read-only",
       });
+      continue;
+    }
+    if (throughSymlink(db, entry) === "skip") {
+      applied++;
       continue;
     }
     const bytes = applyEntry(db, entry, objects, options);
@@ -418,6 +447,7 @@ function assertChunkSize(actual: number, declared: number, hash: Uint8Array, pat
 // the entry would be a no-op apply: the manifest hash (files), mode
 // (dirs), or mode + symlink target (symlinks) already matches.
 function alreadyApplied(db: Database, entry: Exclude<ChangeEntry, { kind: "delete" }>): boolean {
+  if (parentIsSymlink(db, entry.path)) return false;
   const live = resolveInode(db, entry.path, { followSymlinks: false });
   if (live === null) return false;
 
