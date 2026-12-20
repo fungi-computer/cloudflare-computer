@@ -1,6 +1,6 @@
 {
   "name": "@fungi.computer/cloudflare-computer",
-  "version": "0.2.1-fungi.7",
+  "version": "0.2.1-fungi.8",
   "author": "Levi <levi@technomancy.dev>",
   "description": "Fork of Cloudflare Computer 0.2.1 (@cloudflare/computer) with persisted worker-shell state",
   "license": "MIT",
@@ -108,7 +108,7 @@
   },
   "dependencies": {
     "acorn": "8.18.0",
-    "@fungi.computer/capnweb": "0.12.0-fungi.1",
+    "@fungi.computer/capnweb": "0.12.0-fungi.2",
     "just-bash": "3.4.2"
   },
   "peerDependencies": {
@@ -163,10 +163,7 @@
         "status": "not-applicable",
         "reason": "Upstream Cloudflare Computer documents this API; the fork adds no documentation surface"
       },
-      "pack": {
-        "status": "not-applicable",
-        "reason": "Publication of the fork is a separate approval"
-      },
+      "pack": "required",
       "smoke": {
         "status": "not-applicable",
         "reason": "packages/computer runtime-proof exercises the built package in workerd"
