@@ -19,6 +19,7 @@ export {
 } from "./cloudflare-container.js";
 export {
   type IWorkspaceContainerAPI,
+  type WorkspaceContainerOptions,
   WorkspaceContainerAPI,
   type WorkspaceRef,
   withWorkspaceContainer,

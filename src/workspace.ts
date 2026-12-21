@@ -9,6 +9,12 @@
 // Command-backend pre-exec push / post-exec pull brackets are
 // routed through Workspace.runtime.exec.
 
+/** A checkpoint is usable only while its guest write barrier remains held. */
+export interface WorkspaceWriteBarrier extends Disposable {
+  assertHeld(): void;
+}
+
+import type { RpcStub } from "@fungi.computer/capnweb";
 import type { ShellRPC } from "@cloudflare/computer-rpc";
 import { pullOnce, pushOnce, reconcileWatermarks } from "@cloudflare/computer-rpc/driver";
 import {
@@ -609,8 +615,51 @@ export class Workspace {
     );
   }
 
-  pull(id?: string): Promise<ApplyResult> {
-    return this.#serialize(id, (resolvedId) => this.#pullResolved(resolvedId));
+  /** Hold guest filesystem mutations until teardown or a refused checkpoint releases the capability. */
+  async blockWrites(id: string, signal: AbortSignal): Promise<WorkspaceWriteBarrier> {
+    signal.throwIfAborted();
+    const handle = await this.#handleFor(id);
+    signal.throwIfAborted();
+    if (handle.sync === "none") throw new Error("This Computer cannot pause file writes safely");
+    const disconnect = () => {
+      void handle.close?.().catch((cause) => {
+        console.error("Could not close the timed-out Computer save connection", cause);
+      });
+    };
+    signal.addEventListener("abort", disconnect, { once: true });
+    let barrier: RpcStub<Disposable> | undefined;
+    try {
+      const snapshot = await handle.rpc.sync.fetchChanges({ holdWrites: true });
+      barrier = snapshot.writeBarrier;
+      await snapshot.stream.cancel();
+      if (barrier === undefined)
+        throw new Error("This Computer did not confirm that file writes are paused; Restart was refused");
+      signal.throwIfAborted();
+      const held = barrier;
+      let valid = true;
+      const invalidate = () => { valid = false; };
+      held.onRpcBroken(invalidate);
+      void handle.closed?.then(invalidate, invalidate);
+      return {
+        assertHeld() {
+          signal.throwIfAborted();
+          if (!valid) throw new Error("The Computer connection closed before Restart could protect its saved files");
+        },
+        [Symbol.dispose]() {
+        valid = false;
+        signal.removeEventListener("abort", disconnect);
+        held[Symbol.dispose]();
+      } };
+    } catch (cause) {
+      signal.removeEventListener("abort", disconnect);
+      barrier?.[Symbol.dispose]();
+      throw cause;
+    }
+  }
+
+  /** A teardown checkpoint requests confirmation that open-file buffers were flushed. */
+  pull(id?: string, options: { flushOpenFiles?: true } = {}): Promise<ApplyResult> {
+    return this.#serialize(id, (resolvedId) => this.#pullResolved(resolvedId, undefined, options));
   }
 
   /**
@@ -680,7 +729,7 @@ export class Workspace {
     });
   }
 
-  #pullResolved(resolvedId: string | undefined, expectedRuntimeId?: string): Promise<ApplyResult> {
+  #pullResolved(resolvedId: string | undefined, expectedRuntimeId?: string, options: { flushOpenFiles?: true } = {}): Promise<ApplyResult> {
     return withSpan(
       this.#observer,
       "workspace.sync.pull",
@@ -694,7 +743,7 @@ export class Workspace {
             assertExecutionRuntime("post-command sync", expectedRuntimeId, handle.runtimeId);
           }
           if (handle.sync === "none") return { applied: 0, skipped: [] };
-          return pullOnce(this.#db, handle.rpc.sync, resolvedId);
+          return pullOnce(this.#db, handle.rpc.sync, resolvedId, options);
         });
       },
       (span, outcome) => {

@@ -83,6 +83,7 @@
     "package/dist/shared-worker-shell.d.ts",
     "package/dist/shared-worker-shell.js",
     "package/dist/shared-worker-shell.js.map",
+    "package/dist/shared-workspace.d.ts",
     "package/dist/tools/index.d.ts",
     "package/dist/tools/index.js",
     "package/dist/tools/index.js.map",

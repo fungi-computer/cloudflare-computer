@@ -57,6 +57,7 @@ import {
 import { WorkspaceTransportError } from "../../transport-failure.js";
 import type { IWorkspaceContainerAPI, WorkspaceRef } from "./container-host.js";
 import { probeComputerdHealth } from "./health-probe.js";
+import { ComputerUnresponsiveError } from "./container-unresponsive.js";
 
 // What the backend's `container` factory returns: anything with
 // a getWorkspaceContainer() method — the shape withWorkspaceContainer
@@ -65,19 +66,6 @@ import { probeComputerdHealth } from "./health-probe.js";
 // (Workers RPC exposes the method as a pipelined callable).
 export interface ContainerHostHolder {
   getWorkspaceContainer(): IWorkspaceContainerAPI | Promise<IWorkspaceContainerAPI>;
-}
-
-/** A reconnect failed. Only the owner can choose to discard unsaved work. */
-class ComputerUnresponsiveError extends Error {
-  readonly code = "computer_unresponsive";
-  override readonly name = "ComputerUnresponsiveError";
-
-  constructor(readonly runtimeId: string, cause: unknown) {
-    super(
-      "The running Computer stopped responding. Try again or ask the owner to restart it. Unsaved files may be lost on restart.",
-      { cause },
-    );
-  }
 }
 
 export interface CloudflareContainerBackendOptions {
@@ -122,13 +110,6 @@ export interface CloudflareContainerBackendOptions {
   // timers warm. Default 20_000ms. Set 0 to disable.
   heartbeatIntervalMs?: number;
 
-  // Number of cold launch retries after startup readiness
-  // fails. The first attempt runs host.start() then probes computerd;
-  // each restart attempt runs host.restart() then probes computerd
-  // again. Defaults to 1 (one restart after the initial start).
-  // Set 0 to disable retries. Reconnects never restart a running guest.
-  restartAttempts?: number;
-
   // Per-probe timeout for the startup health probe. Defaults to
   // 2 seconds. The shared probeComputerdHealth helper aborts the request
   // when it elapses; the next probe in the loop carries the
@@ -154,7 +135,6 @@ const DEFAULT_EGRESS_HOST = "computer.internal";
 const DEFAULT_CONTAINER_PORT = 8080;
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
-const DEFAULT_RESTART_ATTEMPTS = 1;
 const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 2_000;
 const DEFAULT_HEALTH_RETRY_INITIAL_DELAY_MS = 250;
 const DEFAULT_HEALTH_RETRY_MAX_DELAY_MS = 2_000;
@@ -195,7 +175,6 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
       containerPort: options.containerPort ?? DEFAULT_CONTAINER_PORT,
       connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
       heartbeatIntervalMs: options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
-      restartAttempts: options.restartAttempts ?? DEFAULT_RESTART_ATTEMPTS,
       healthProbeTimeoutMs: options.healthProbeTimeoutMs ?? DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
       healthRetryInitialDelayMs:
         options.healthRetryInitialDelayMs ?? DEFAULT_HEALTH_RETRY_INITIAL_DELAY_MS,
@@ -231,10 +210,11 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
     try {
       ({ runtimeId } = await host.start(env, this.#egress.mode === "direct"));
     } catch (error) {
+      if (error instanceof ComputerUnresponsiveError) throw error;
       throw new WorkspaceTransportError(
         this.#formatStageError("start", {
           attempt: 1,
-          maxAttempts: this.#options.restartAttempts + 1,
+          maxAttempts: 1,
           restarts: 0,
           lastError: error,
           priorExit,
@@ -251,7 +231,7 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
       throw new WorkspaceTransportError(
         this.#formatStageError("egress", {
           attempt: 1,
-          maxAttempts: this.#options.restartAttempts + 1,
+          maxAttempts: 1,
           restarts: 0,
           lastError: error,
           priorExit,
@@ -265,7 +245,7 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
     // the upgrade can arrive before the POST resolves.
     this.#armUpgrade();
 
-    runtimeId = await this.#readyWithRestarts(host, env, deadline, priorExit, runtimeId, healthy);
+    runtimeId = await this.#ready(host, deadline, priorExit, runtimeId, healthy);
     await this.#postConnect(host, deadline);
     const ws = await this.#waitForUpgrade(deadline);
 
@@ -413,83 +393,38 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
     this.#rejectUpgrade = undefined;
   }
 
-  // Drive startup readiness with bounded restart attempts. Each
-  // attempt runs the shared probe in a backoff loop until either
-  // computerd answers, the per-attempt budget elapses, or the overall
-  // connect deadline elapses. On a failed attempt with restarts
-  // remaining, run host.restart(env) and try again.
-  async #readyWithRestarts(
+  // Readiness never authorizes destroying a generation. A cold daemon may
+  // already have startup writes, including behind a non-container host adapter.
+  async #ready(
     host: IWorkspaceContainerAPI,
-    env: Record<string, string>,
     deadline: number,
     priorExit: { exitedAt: number; reason: string } | null,
-    initialRuntimeId: string,
+    runtimeId: string,
     reconnecting: boolean,
   ): Promise<string> {
-    const maxAttempts = reconnecting ? 1 : this.#options.restartAttempts + 1;
-    // Split the remaining time across attempts so a failing
-    // first attempt doesn't starve the restart-retry. Floor at
-    // 250ms so a near-deadline last attempt still has room to
-    // dispatch a probe rather than collapsing to ~1ms.
-    const totalBudget = Math.max(0, deadline - Date.now());
-    const perAttemptBudget = Math.max(250, Math.floor(totalBudget / maxAttempts));
-    let attempt = 0;
-    let restarts = 0;
     let lastError: unknown;
-    let runtimeId = initialRuntimeId;
-
-    while (attempt < maxAttempts) {
-      attempt++;
-      const attemptDeadline = Math.min(deadline, Date.now() + perAttemptBudget);
-      const ok = await this.#probeUntilHealthy(host, attemptDeadline).then(
-        () => true,
-        (error) => {
-          lastError = error;
-          return false;
-        },
-      );
-      if (ok) {
-        await host.markHealthy(runtimeId);
-        return runtimeId;
-      }
-
-      if (attempt < maxAttempts) {
-        try {
-          ({ runtimeId } = await host.restart(env, this.#egress.mode === "direct", runtimeId));
-          restarts++;
-        } catch (error) {
-          this.#rejectUpgrade?.(error);
-          this.#clearUpgrade();
-          throw new WorkspaceTransportError(
-            this.#formatStageError("restart", {
-              attempt,
-              maxAttempts,
-              restarts,
-              lastError: error,
-            }),
-            { cause: error, stage: "restart" },
-          );
-        }
-      }
+    try {
+      await this.#probeUntilHealthy(host, deadline);
+      await host.markHealthy(runtimeId);
+      return runtimeId;
+    } catch (error) {
+      lastError = error;
     }
-
-    this.#rejectUpgrade?.(new Error("computerd never became healthy"));
+    this.#rejectUpgrade?.(lastError);
     this.#clearUpgrade();
-    if (reconnecting) {
-      // Only a live generation is frozen. A real exit still lets Workspace reconnect.
-      const current = await host.status().catch(() => null);
-      if (!current || (current.running && current.runtimeId === runtimeId && current.healthy))
-        throw new ComputerUnresponsiveError(runtimeId, lastError);
-    }
+    if (!reconnecting)
+      throw new ComputerUnresponsiveError(
+        runtimeId, lastError,
+        `The Computer did not finish starting. Its files could not be saved, so it was not restarted. ${describeError(lastError)}`,
+      );
+    const current = await host.status().catch(() => null);
+    if (!current || (current.running && current.runtimeId === runtimeId && current.healthy))
+      throw new ComputerUnresponsiveError(runtimeId, lastError);
     throw new WorkspaceTransportError(
       this.#formatStageError("health", {
-        attempt,
-        maxAttempts,
-        restarts,
-        lastError,
-        priorExit,
+        attempt: 1, maxAttempts: 1, restarts: 0, lastError, priorExit,
       }),
-      lastError instanceof Error ? { cause: lastError, stage: "health" } : { stage: "health" },
+      { cause: lastError, stage: "health" },
     );
   }
 

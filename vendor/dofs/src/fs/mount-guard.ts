@@ -22,6 +22,24 @@ import type { Database } from "../storage.js";
 // same: the empty case must skip the SQL lookup on every check.
 const cache = new WeakMap<Database, readonly string[]>();
 
+// A checkpoint owns each hold until its RPC capability is disposed. Multiple
+// callers cannot release one another's hold; the last holder resumes writes.
+const writeHolds = new WeakMap<Database, Set<object>>();
+export function blockWorkspaceWrites(db: Database): () => void {
+  const holds = writeHolds.get(db) ?? new Set<object>();
+  const hold = {};
+  holds.add(hold);
+  writeHolds.set(db, holds);
+  return () => {
+    if (!holds.delete(hold)) return;
+    if (holds.size === 0 && writeHolds.get(db) === holds) writeHolds.delete(db);
+  };
+}
+export function assertWorkspaceWritesAvailable(db: Database, path = "/"): void {
+  if ((writeHolds.get(db)?.size ?? 0) > 0)
+    throw createWorkspaceError("EROFS", "Computer files are paused while saving for Restart", path);
+}
+
 // Public so the workspace-side indexer can drop the cache after it
 // writes a new _vfs_mounts row. Tests also call it when they stage
 // a mount fixture by direct SQL.
@@ -64,6 +82,7 @@ function overlapsRoot(path: string, root: string): boolean {
 // shape matches the existing createWorkspaceError contract so
 // surface callers see a normal WorkspaceFsError.
 export function assertNotReadOnly(db: Database, path: string): void {
+  assertWorkspaceWritesAvailable(db, path);
   const roots = getReadOnlyMountRoots(db);
   if (roots.length === 0) return;
   for (const root of roots) {
@@ -77,6 +96,7 @@ export function assertNotReadOnly(db: Database, path: string): void {
 // Unlike recursive removal, walking through an ancestor of a mount does
 // not modify the protected subtree.
 export function assertNotInReadOnlyMount(db: Database, path: string): void {
+  assertWorkspaceWritesAvailable(db, path);
   const roots = getReadOnlyMountRoots(db);
   for (const root of roots) {
     if (isAtOrBelowRoot(path, root)) {

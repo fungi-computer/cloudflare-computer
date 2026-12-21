@@ -19,6 +19,7 @@
 // an RpcTarget so it works the same in-isolate and across RPC.
 
 import { RpcTarget } from "cloudflare:workers";
+import type { WorkspaceWriteBarrier } from "../../workspace.js";
 import { WorkspaceTransportError } from "../../transport-failure.js";
 import {
   type ContainerExitInfo,
@@ -27,7 +28,8 @@ import {
   installContainerMonitor,
   getContainerLifecycle,
 } from "./container-lifecycle.js";
-import { CurrentContainerRuntimeIdentity } from "./container-runtime-identity.js";
+import { CurrentContainerRuntimeIdentity, type ContainerRuntimeIdentity } from "./container-runtime-identity.js";
+import { ComputerUnresponsiveError } from "./container-unresponsive.js";
 
 export type { ContainerExitInfo } from "./container-lifecycle.js";
 
@@ -72,7 +74,7 @@ export interface IWorkspaceContainerAPI {
 
   markHealthy(runtimeId: string): Promise<void>;
 
-  // Retry only the named generation, and only before it has answered health.
+  // Retry only the named generation, before health and after a verified save.
   restart(env: Record<string, string>, enableInternet: boolean, runtimeId: string): Promise<ContainerRuntimeInfo>;
 
   // Coarse diagnostic state. The `running` flag reports whether
@@ -90,6 +92,11 @@ export interface IWorkspaceContainerAPI {
   exitInfo(): Promise<ContainerExitInfo | null>;
 }
 
+/** The Workspace owner supplies its generation-bound, verified save. */
+export interface WorkspaceContainerOptions {
+  saveWorkspace?: (runtimeId: string) => Promise<WorkspaceWriteBarrier>;
+}
+
 // Concrete implementation. Extends RpcTarget so it travels intact
 // across a Workers RPC boundary; in-isolate callers see plain
 // method calls. Constructed by withWorkspaceContainer's `ws`
@@ -98,8 +105,9 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
   readonly #container: NonNullable<DurableObjectState["container"]>;
   readonly #ctx: DurableObjectState;
   readonly #runtimeIdentity: CurrentContainerRuntimeIdentity;
+  readonly #saveWorkspace: WorkspaceContainerOptions["saveWorkspace"];
 
-  constructor(ctx: DurableObjectState) {
+  constructor(ctx: DurableObjectState, options: WorkspaceContainerOptions = {}) {
     super();
     if (!ctx.container) {
       throw new Error("WorkspaceContainerAPI: DO is not container-enabled (check wrangler.jsonc)");
@@ -107,6 +115,7 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
     this.#container = ctx.container;
     this.#ctx = ctx;
     this.#runtimeIdentity = new CurrentContainerRuntimeIdentity(ctx.storage);
+    this.#saveWorkspace = options.saveWorkspace;
   }
 
   // Dials have separate RPC targets but share one generation. Serialize its
@@ -128,17 +137,33 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
     return this.#transition(() => this.#start(env, enableInternet));
   }
 
+  #monitor(runtime: ContainerRuntimeIdentity) {
+    installContainerMonitor(this.#ctx, this.#container, async () => {
+      const exit = containerExitInfo(this.#ctx);
+      if (exit) await this.#runtimeIdentity.markExited(runtime, exit);
+    });
+  }
+
+  #exitedBeforeSave(runtimeId: string, exit: ContainerExitInfo | null, cause?: unknown) {
+    const reason = exit ? ` ${exit.reason}.` : "";
+    return new ComputerUnresponsiveError(
+      runtimeId, cause,
+      `The Computer exited before a Workspace save could be verified.${reason} Its attached data was not discarded; no replacement was started.`,
+    );
+  }
+
   async #start(env: Record<string, string>, enableInternet: boolean) {
-    const exit = containerExitInfo(this.#ctx);
+    const runtime = await this.#runtimeIdentity.get();
+    const exit = containerExitInfo(this.#ctx) ?? runtime?.exit ?? null;
     if (!this.#container.running || exit !== null) {
-      // An exited generation may still be attached when running lags.
-      if (exit !== null) await destroyContainerExpectingExit(this.#ctx, this.#container);
+      // An unexpected exit is not permission to erase its attached filesystem.
+      // The durable identity survives reconstruction until a verified teardown.
+      if (runtime !== null) throw this.#exitedBeforeSave(runtime.id, exit);
       return this.#launch(env, enableInternet);
     }
-    const runtime =
-      (await this.#runtimeIdentity.get()) ?? (await this.#runtimeIdentity.markStarted(true));
-    installContainerMonitor(this.#ctx, this.#container, () => this.#runtimeIdentity.clear(runtime));
-    return { runtimeId: runtime.id };
+    const current = runtime ?? (await this.#runtimeIdentity.markStarted(true));
+    this.#monitor(current);
+    return { runtimeId: current.id };
   }
 
   markHealthy(runtimeId: string) {
@@ -148,48 +173,75 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
   async #markHealthy(runtimeId: string) {
     const runtime = await this.#runtimeIdentity.get();
     const state = getContainerLifecycle(this.#ctx);
-    if (runtime?.id !== runtimeId || state.expectedExitGeneration === state.currentGeneration)
+    if (!this.#container.running || containerExitInfo(this.#ctx) !== null || runtime?.exit ||
+      runtime?.id !== runtimeId || state.expectedExitGeneration === state.currentGeneration)
       throw new WorkspaceTransportError("Computer changed during startup");
     await this.#runtimeIdentity.markHealthy(runtime);
   }
 
   async discardForRestart(runtimeId: string): Promise<boolean> {
-    return this.#transition(() => this.#discard(runtimeId, false));
+    return this.#discard(runtimeId, false);
   }
 
-  async #discard(runtimeId: string, coldOnly: boolean) {
+  async #discardCandidate(runtimeId: string, coldOnly: boolean) {
     const state = getContainerLifecycle(this.#ctx);
     const runtime = await this.#runtimeIdentity.get();
     if (
       !this.#container.running || runtime?.id !== runtimeId ||
       (coldOnly && runtime.healthy !== false) ||
       state.expectedExitGeneration === state.currentGeneration
-    ) return false;
-    // A reconstructed object has no monitor yet. Observe the actual exit
-    // before allowing another start, even if running still reads true.
-    if (!state.currentMonitorSettled)
-      installContainerMonitor(this.#ctx, this.#container, () => this.#runtimeIdentity.clear(runtime));
-    await destroyContainerExpectingExit(this.#ctx, this.#container);
-    return true;
+    ) return null;
+    const exit = containerExitInfo(this.#ctx) ?? runtime.exit ?? null;
+    if (exit) throw this.#exitedBeforeSave(runtimeId, exit);
+    return runtime;
+  }
+
+  async #discard(runtimeId: string, coldOnly: boolean) {
+    if (!(await this.#transition(() => this.#discardCandidate(runtimeId, coldOnly)))) return false;
+    if (!this.#saveWorkspace)
+      throw new ComputerUnresponsiveError(
+        runtimeId, undefined,
+        "Restart refused: this Computer cannot verify a Workspace save. Its files have been kept.",
+      );
+    // Saving can reconnect to this host. Never hold its transition lock while
+    // the Workspace owner flushes open files and pulls the confirmed snapshot.
+    const checkpoint = await this.#saveWorkspace(runtimeId);
+    try {
+      return await this.#transition(async () => {
+      const runtime = await this.#discardCandidate(runtimeId, coldOnly);
+      if (!runtime) return false;
+      const state = getContainerLifecycle(this.#ctx);
+      if (!state.currentMonitorSettled)
+        this.#monitor(runtime);
+      checkpoint.assertHeld();
+      await destroyContainerExpectingExit(this.#ctx, this.#container);
+      await this.#runtimeIdentity.clear(runtime);
+      return true;
+      });
+    } finally {
+      checkpoint[Symbol.dispose]();
+    }
   }
 
   async restart(env: Record<string, string>, enableInternet: boolean, runtimeId: string) {
-    return this.#transition(async () => {
-      if (!(await this.#discard(runtimeId, true)))
-        throw new WorkspaceTransportError("Computer changed during startup", { stage: "restart" });
-      return this.#launch(env, enableInternet);
-    });
+    if (!(await this.#discard(runtimeId, true)))
+      throw new WorkspaceTransportError("Computer changed during startup", { stage: "restart" });
+    return this.#transition(() => this.#start(env, enableInternet));
   }
 
   async #launch(env: Record<string, string>, enableInternet: boolean) {
     const runtime = await this.#runtimeIdentity.markStarted();
     try {
       this.#container.start({ enableInternet, env });
-      installContainerMonitor(this.#ctx, this.#container, () => this.#runtimeIdentity.clear(runtime));
+      this.#monitor(runtime);
       return { runtimeId: runtime.id };
     } catch (error) {
-      await this.#runtimeIdentity.clear(runtime);
-      throw error;
+      const exit = {
+        reason: `Launch failed: ${error instanceof Error ? error.message : String(error)}`,
+        exitedAt: Date.now(),
+      };
+      await this.#runtimeIdentity.markExited(runtime, exit);
+      throw this.#exitedBeforeSave(runtime.id, exit, error);
     }
   }
 
@@ -198,16 +250,16 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
   }
 
   async #status() {
-    const exit = containerExitInfo(this.#ctx);
+    const runtime = await this.#runtimeIdentity.get();
+    const exit = containerExitInfo(this.#ctx) ?? runtime?.exit ?? null;
     if (!this.#container.running || exit)
-      return { running: false, healthy: false, runtimeId: null, exit };
-    // A guest from before health tracking may already hold unsaved edits.
-    const runtime = (await this.#runtimeIdentity.get()) ?? (await this.#runtimeIdentity.markStarted(true));
-    return { running: true, healthy: runtime.healthy !== false, runtimeId: runtime.id, exit };
+      return { running: false, healthy: false, runtimeId: runtime?.id ?? null, exit };
+    const current = runtime ?? (await this.#runtimeIdentity.markStarted(true));
+    return { running: true, healthy: current.healthy !== false, runtimeId: current.id, exit };
   }
 
   async exitInfo(): Promise<ContainerExitInfo | null> {
-    return containerExitInfo(this.#ctx);
+    return containerExitInfo(this.#ctx) ?? (await this.#runtimeIdentity.get())?.exit ?? null;
   }
 
   async interceptAllOutboundHttp(ref: WorkspaceRef, token: string) {
@@ -238,8 +290,8 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
     // Short-circuit if the container is known to have exited.
     // WorkspaceTransportError is classified by
     // isWorkspaceTransportFailure, so the Workspace cache drops
-    // the stale handle and the next operation reconnects against
-    // a fresh generation.
+    // the stale handle. The next dial observes the retained exit and
+    // refuses replacement rather than destroying its remaining data.
     const exit = containerExitInfo(this.#ctx);
     if (exit !== null) {
       throw new WorkspaceTransportError(`container exited: ${exit.reason}`);

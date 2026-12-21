@@ -20,6 +20,8 @@ export type { MkdirOptions } from "./fs/mkdir.js";
 // overlap check.
 export {
   assertNotReadOnly,
+  assertWorkspaceWritesAvailable,
+  blockWorkspaceWrites,
   getReadOnlyMountRoots,
   invalidateReadOnlyMountCache,
   readOnlyRootFor,
@@ -31,6 +33,7 @@ export type { RmOptions } from "./fs/rm.js";
 export { lstat, stat, type WorkspaceStatResult } from "./fs/stat.js";
 export { symlink } from "./fs/symlink.js";
 export type { WriteFileContent, WriteFileOptions } from "./fs/writeFile.js";
+export { flushWriteBuffersSync } from "./fs/writeFile.js";
 export type { FileEncoding, SQLiteWorkspaceProviderOptions } from "./provider.js";
 export { SQLiteWorkspaceProvider } from "./provider.js";
 export { initializeSchema, ROOT_INODE, SCHEMA_VERSION } from "./schema/index.js";

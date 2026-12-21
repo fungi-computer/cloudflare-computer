@@ -520,3 +520,26 @@ today.
 ## License
 
 MIT. See [`LICENSE`](../../LICENSE).
+
+
+## Container teardown
+
+`WorkspaceContainerAPI` requires its Workspace owner's `saveWorkspace(runtimeId)`
+port before `restart()` or `discardForRestart()` destroys an attached generation.
+The port must flush open files and synchronize them durably, and must reject if
+that generation cannot be saved. No port means Restart is refused. Saving runs
+outside the lifecycle transition lock; the host checks the same generation again
+before destruction. A new healthy generation cannot be discarded by a stale cold
+retry.
+
+An observed exit keeps the durable runtime identity and refuses replacement,
+even after the host object is reconstructed. The runtime cannot flush after it
+has exited. The guard preserves remaining attached data rather than silently
+replacing it with an empty guest; it cannot recover bytes already lost in a crash.
+
+The save port returns a `WorkspaceWriteBarrier`, not a bare completion. It must
+keep guest mutations blocked until its capability is disposed. The container
+owner checks `assertHeld()` immediately before destruction and disposes the
+checkpoint on success, refusal and failure. `Workspace.blockWrites()` obtains
+that capability through the maintained RPC transport; open buffers flush before
+the hold, and loss of its connection invalidates the checkpoint.

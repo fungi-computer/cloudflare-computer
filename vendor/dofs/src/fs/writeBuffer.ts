@@ -107,6 +107,10 @@ export function listPendingByParent(db: Database, parentInode: number): WriteBuf
   return listPendingWriteBuffers(db).filter((entry) => entry.pending?.parentInode === parentInode);
 }
 
+export function listWriteBuffers(db: Database): [number, WriteBufferEntry][] {
+  return [...(caches.get(db)?.byInode ?? [])];
+}
+
 export function listPendingWriteBuffers(db: Database): WriteBufferEntry[] {
   const cache = caches.get(db);
   if (cache === undefined) return [];

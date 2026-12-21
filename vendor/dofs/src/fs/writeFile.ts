@@ -19,6 +19,7 @@ import {
   getPendingWriteBufferByPath,
   getWriteBuffer,
   listPendingWriteBuffers,
+  listWriteBuffers,
   promotePendingToInode,
   setWriteBuffer,
   type WriteBufferEntry,
@@ -822,47 +823,62 @@ export function releaseWriteBufferSync(db: Database, path: string, now: () => nu
     return;
   }
 
+  commitWriteBuffer(db, node.inode, entry, now);
+  deleteWriteBuffer(db, node.inode);
+}
+
+function commitWriteBuffer(
+  db: Database,
+  inode: number,
+  entry: WriteBufferEntry,
+  now: () => number,
+): void {
   const mtime = now();
   const mode = entry.mode & 0o7777;
   const buffered = entry.buf.subarray(0, entry.size);
 
-  try {
-    if (entry.dirtyPath === undefined || entry.dirtyTargetPath === undefined) {
-      throw createWorkspaceError("EIO", `buffer has no writable path: ${canonical}`, canonical);
-    }
-    assertNotReadOnly(db, entry.dirtyPath);
-    assertNotReadOnly(db, entry.dirtyTargetPath);
-    db.transactionSync(() => {
-      if (entry.size === 0) {
-        // An empty file owns no chunk rows; clear any old ones the
-        // buffer would otherwise have replaced and bump metadata.
-        db.run("DELETE FROM vfs_chunks WHERE inode = ?", node.inode);
-        const rev = incrementRev(db);
-        db.run(
-          "UPDATE vfs_nodes SET mode = ?, mtime = ?, rev = ?, size = 0, manifest_hash = NULL WHERE inode = ?",
-          mode,
-          mtime,
-          rev,
-          node.inode,
-        );
-        return;
-      }
-      applyChunkedInodeUpdate(
-        db,
-        node.inode,
-        entry.size,
+  if (entry.dirtyPath === undefined || entry.dirtyTargetPath === undefined) {
+    throw createWorkspaceError("EIO", "An open file has no writable path");
+  }
+  assertNotReadOnly(db, entry.dirtyPath);
+  assertNotReadOnly(db, entry.dirtyTargetPath);
+  db.transactionSync(() => {
+    if (entry.size === 0) {
+      // An empty file owns no chunk rows; clear any old ones the
+      // buffer would otherwise have replaced and bump metadata.
+      db.run("DELETE FROM vfs_chunks WHERE inode = ?", inode);
+      const rev = incrementRev(db);
+      db.run(
+        "UPDATE vfs_nodes SET mode = ?, mtime = ?, rev = ?, size = 0, manifest_hash = NULL WHERE inode = ?",
         mode,
         mtime,
-        (_idx, start, end) => start < entry.size && end > 0,
-        (_idx, start, end) => buffered.subarray(start, Math.min(end, entry.size)),
+        rev,
+        inode,
       );
-    });
-  } catch (error) {
-    deleteWriteBuffer(db, node.inode);
-    throw error;
-  }
+      return;
+    }
+    applyChunkedInodeUpdate(
+      db,
+      inode,
+      entry.size,
+      mode,
+      mtime,
+      (_idx, start, end) => start < entry.size && end > 0,
+      (_idx, start, end) => buffered.subarray(start, Math.min(end, entry.size)),
+    );
+  });
+  entry.dirty = false;
+}
 
-  deleteWriteBuffer(db, node.inode);
+/** Commit open-file bytes before a sync snapshot without closing their handles. */
+export function flushWriteBuffersSync(db: Database, now: () => number): void {
+  for (const [inode, entry] of listWriteBuffers(db)) {
+    if (!entry.dirty) continue;
+    let committedInode = inode;
+    if (entry.pending !== undefined) committedInode = commitPendingBuffer(db, entry, now);
+    else commitWriteBuffer(db, inode, entry, now);
+    if (entry.openCount <= 0) deleteWriteBuffer(db, committedInode);
+  }
 }
 
 // Commit a pending-create buffer to SQLite. Returns the real inode
@@ -880,67 +896,60 @@ function commitPendingBuffer(db: Database, entry: WriteBufferEntry, now: () => n
   const buffered = entry.buf.subarray(0, entry.size);
 
   let realInode = 0;
-  try {
-    db.transactionSync(() => {
-      assertNotReadOnly(db, canonicalPath);
-      const targetPath = childPath(db, parentInode, leafName, canonicalPath);
-      assertNotReadOnly(db, targetPath);
-      // Re-check at commit time: a non-buffered writeFile or another
-      // out-of-band path could have landed between open and release.
-      const collision = db.one<{ child_inode: number }>(
-        "SELECT child_inode FROM vfs_dirents WHERE parent_inode = ? AND name = ?",
-        parentInode,
-        leafName,
+  db.transactionSync(() => {
+    assertNotReadOnly(db, canonicalPath);
+    const targetPath = childPath(db, parentInode, leafName, canonicalPath);
+    assertNotReadOnly(db, targetPath);
+    // Re-check at commit time: a non-buffered writeFile or another
+    // out-of-band path could have landed between open and release.
+    const collision = db.one<{ child_inode: number }>(
+      "SELECT child_inode FROM vfs_dirents WHERE parent_inode = ? AND name = ?",
+      parentInode,
+      leafName,
+    );
+    if (collision !== undefined) {
+      throw createWorkspaceError(
+        "EEXIST",
+        `path exists at commit time: ${canonicalPath}`,
+        canonicalPath,
       );
-      if (collision !== undefined) {
-        throw createWorkspaceError(
-          "EEXIST",
-          `path exists at commit time: ${canonicalPath}`,
-          canonicalPath,
+    }
+    const rev = incrementRev(db);
+    const row = db.one<{ inode: number }>(
+      "INSERT INTO vfs_nodes (type, mode, mtime, rev, size, manifest_hash) VALUES ('file', ?, ?, ?, ?, NULL) RETURNING inode",
+      mode,
+      mtime,
+      rev,
+      entry.size,
+    );
+    if (row === undefined) {
+      throw createWorkspaceError("EIO", "failed to allocate inode");
+    }
+    insertFileDirent(db, parentInode, leafName, row.inode, targetPath);
+    if (entry.size > 0) {
+      const inode = row.inode;
+      const chunkCount = Math.ceil(entry.size / CHUNK_SIZE);
+      for (let idx = 0; idx < chunkCount; idx++) {
+        const start = idx * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, entry.size);
+        const chunkBytes = buffered.subarray(start, end);
+        const chunk = {
+          hash: sha256(chunkBytes),
+          bytes: chunkBytes,
+          size: chunkBytes.byteLength,
+        };
+        upsertChunkBlob(db, chunk, mtime);
+        db.run(
+          "INSERT INTO vfs_chunks (inode, idx, hash, size) VALUES (?, ?, ?, ?)",
+          inode,
+          idx,
+          chunk.hash,
+          chunk.size,
         );
       }
-      const rev = incrementRev(db);
-      const row = db.one<{ inode: number }>(
-        "INSERT INTO vfs_nodes (type, mode, mtime, rev, size, manifest_hash) VALUES ('file', ?, ?, ?, ?, NULL) RETURNING inode",
-        mode,
-        mtime,
-        rev,
-        entry.size,
-      );
-      if (row === undefined) {
-        throw createWorkspaceError("EIO", "failed to allocate inode");
-      }
-      insertFileDirent(db, parentInode, leafName, row.inode, targetPath);
-      if (entry.size > 0) {
-        const inode = row.inode;
-        const chunkCount = Math.ceil(entry.size / CHUNK_SIZE);
-        for (let idx = 0; idx < chunkCount; idx++) {
-          const start = idx * CHUNK_SIZE;
-          const end = Math.min(start + CHUNK_SIZE, entry.size);
-          const chunkBytes = buffered.subarray(start, end);
-          const chunk = {
-            hash: sha256(chunkBytes),
-            bytes: chunkBytes,
-            size: chunkBytes.byteLength,
-          };
-          upsertChunkBlob(db, chunk, mtime);
-          db.run(
-            "INSERT INTO vfs_chunks (inode, idx, hash, size) VALUES (?, ?, ?, ?)",
-            inode,
-            idx,
-            chunk.hash,
-            chunk.size,
-          );
-        }
-      }
-      realInode = row.inode;
-    });
-  } catch (error) {
-    // Transaction rolled back; drop the buffer so the next caller
-    // starts clean.
-    deleteWriteBuffer(db, pendingInode);
-    throw error;
-  }
+    }
+    realInode = row.inode;
+  });
   promotePendingToInode(db, pendingInode, realInode);
   entry.dirty = false;
   return realInode;

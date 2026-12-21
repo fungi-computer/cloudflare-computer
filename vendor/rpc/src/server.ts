@@ -6,6 +6,8 @@
 
 import {
   applyChangesSync,
+  assertWorkspaceWritesAvailable,
+  blockWorkspaceWrites,
   type ChangeCursor,
   type ChangeEntry,
   coalesceChanges,
@@ -14,6 +16,7 @@ import {
   type Database,
   DEFAULT_IGNORE,
   fetchObjects,
+  flushWriteBuffersSync,
   hasObjects,
   materialiseChange,
   readFetchCursor,
@@ -21,7 +24,7 @@ import {
   stageBlob,
   writeFetchCursor,
 } from "@cloudflare/dofs";
-import { newWebSocketRpcSession, nodeHttpBatchRpcResponse, RpcTarget } from "@fungi.computer/capnweb";
+import { newWebSocketRpcSession, nodeHttpBatchRpcResponse, RpcStub, RpcTarget } from "@fungi.computer/capnweb";
 
 import { trackStub, untrackStub } from "./debug.js";
 import type { ExecEvent, ShellRPC, SyncRPC, WorkspaceRPC } from "./interface.js";
@@ -56,6 +59,8 @@ export interface RunnerLike {
 }
 
 export interface ServerOptions {
+  /** False for a disk shim: its external writers bypass the VFS guard. */
+  canBlockWrites?: boolean;
   ignore?: string[];
   /**
    * Optional hook fired inside the SyncRPC `push` handler, right
@@ -80,17 +85,26 @@ export interface ServerOptions {
    *
    * Fires on every fetch, including ones that would otherwise
    * stream zero entries — the hook is what produces the entries in
-   * the first place. Errors are caught and logged; a hook failure
-   * must not fail the fetch.
+   * the first place. A failed reconcile refuses the snapshot so a caller
+   * cannot mistake an incomplete file save for a completed one.
    */
   beforeFetch?: () => void | Promise<void>;
+}
+
+class WriteBarrierServer extends RpcTarget implements Disposable {
+  #release: (() => void) | undefined;
+  constructor(release: () => void) { super(); this.#release = release; }
+  [Symbol.dispose](): void {
+    this.#release?.();
+    this.#release = undefined;
+  }
 }
 
 class SyncRPCServer extends RpcTarget implements SyncRPC {
   constructor(
     private readonly db: Database,
     private readonly options: Required<Pick<ServerOptions, "ignore">> &
-      Pick<ServerOptions, "afterApply" | "beforeFetch">,
+      Pick<ServerOptions, "afterApply" | "beforeFetch" | "canBlockWrites">,
   ) {
     super();
     trackStub(this);
@@ -104,6 +118,7 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
     senderRev: number;
     changes: ReadableStream<ChangeEntry>;
   }): Promise<{ rev: number; appliedPushCursor: ChangeCursor }> {
+    assertWorkspaceWritesAvailable(this.db);
     const entries: ChangeEntry[] = [];
     const reader = input.changes.getReader();
     try {
@@ -129,6 +144,7 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
     // local writes: bump rev through the normal apply path,
     // leave pushRev untouched so the outbound sync loop
     // ships them upstream on the next tick.
+    assertWorkspaceWritesAvailable(this.db);
     const isPeer = input.senderRev > 0;
     // Wrap the whole batch in a single transactionSync so a
     // mid-stream failure (e.g. a missing chunk in applyChangesSync's
@@ -162,33 +178,33 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
     };
   }
 
-  async fetchChanges(input: { after?: ChangeCursor; ignore?: string[] }): Promise<{
+  async fetchChanges(input: { after?: ChangeCursor; ignore?: string[]; flushOpenFiles?: true; holdWrites?: true }): Promise<{
+    openFilesFlushed?: true;
+    writeBarrier?: RpcStub<Disposable>;
     currentCursor: ChangeCursor;
     appliedPushCursor: ChangeCursor;
     stream: ReadableStream<ChangeEntry>;
   }> {
-    if (this.options.beforeFetch !== undefined) {
-      try {
-        await this.options.beforeFetch();
-      } catch (err) {
-        // Settle hook failures must not surface as fetch failures —
-        // we still want to stream whatever's already in the store.
-        // Log so the operator notices a wedged shim, then carry on.
-        console.warn("[SyncRPCServer] beforeFetch hook failed:", err);
-      }
-    }
+    if (input.holdWrites === true && this.options.canBlockWrites === false)
+      throw new Error("This Computer cannot pause file writes safely; Restart was refused");
+    if (this.options.beforeFetch !== undefined) await this.options.beforeFetch();
+    flushWriteBuffersSync(this.db, Date.now);
     const after = input.after ?? { rev: 0, path: null };
     const ignore =
       input.ignore ?? (this.options.ignore.length > 0 ? this.options.ignore : DEFAULT_IGNORE);
     const snapshotRev = currentRev(this.db);
     const currentCursor = { rev: snapshotRev, path: null };
-    return {
+    const snapshot: Awaited<ReturnType<SyncRPC["fetchChanges"]>> = {
       currentCursor,
       appliedPushCursor: readFetchCursor(this.db),
       stream: iterableToReadableStream(
         coalesceChanges(this.db, after, { ignore, through: currentCursor }),
       ),
     };
+    if (input.flushOpenFiles === true) snapshot.openFilesFlushed = true;
+    if (input.holdWrites === true)
+      snapshot.writeBarrier = new RpcStub(new WriteBarrierServer(blockWorkspaceWrites(this.db)));
+    return snapshot;
   }
 
   async readEntry(path: string): Promise<ChangeEntry | null> {
@@ -311,6 +327,7 @@ class WorkspaceRPCServer extends RpcTarget implements WorkspaceRPC {
 export function createSyncServer(db: Database, options: ServerOptions = {}): SyncRPC {
   return new SyncRPCServer(db, {
     ignore: options.ignore ?? [],
+    canBlockWrites: options.canBlockWrites,
     afterApply: options.afterApply,
     beforeFetch: options.beforeFetch,
   });

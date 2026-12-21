@@ -72,11 +72,12 @@ export async function pullOnce(
   db: Database,
   remote: SyncRPC,
   backend?: string,
+  options: { flushOpenFiles?: true } = {},
 ): Promise<ApplyResult> {
   // Delegate to the inner implementation with retried=false. See
   // pullOnceImpl for the fetchChanges round trip, invariant check,
   // reset-and-retry path, and batched apply loop.
-  return pullOnceImpl(db, remote, backend, false);
+  return pullOnceImpl(db, remote, backend, false, options);
 }
 
 // Inner pullOnce that knows whether it is already a retry. The
@@ -89,6 +90,7 @@ async function pullOnceImpl(
   remote: SyncRPC,
   backend: string | undefined,
   retried: boolean,
+  options: { flushOpenFiles?: true },
 ): Promise<ApplyResult> {
   const after = readFetchCursor(db, backend);
   const localPushRev = readWatermark(db, "pushRev", backend);
@@ -106,8 +108,13 @@ async function pullOnceImpl(
   // invariant trip, and any throw inside the batch loop. Disposing the
   // envelope tears down the contained stream stub, releasing the
   // remote iterator.
-  const fetchResult = await remote.fetchChanges({ after });
+  const fetchResult = await remote.fetchChanges({ after, ...options });
   try {
+    if (options.flushOpenFiles === true && fetchResult.openFilesFlushed !== true) {
+      const failure = new Error("The Computer could not confirm that its open files were saved");
+      await fetchResult.stream.cancel(failure);
+      throw failure;
+    }
     const { currentCursor, appliedPushCursor } = fetchResult;
     // Cross-side watermark divergence. Two shapes are recoverable:
     //   * appliedPushCursor.rev < localPushRev: the remote forgot
@@ -169,7 +176,7 @@ async function pullOnceImpl(
       // The remote lost state it produced, so the re-baselining push
       // must ship those paths too.
       forgetUpstreamOrigin(db, backend);
-      return pullOnceImpl(db, remote, backend, true);
+      return pullOnceImpl(db, remote, backend, true, options);
     }
     // After the retry path above, this assertion guards a
     // divergence that survived a reset. Tear down rather than loop.

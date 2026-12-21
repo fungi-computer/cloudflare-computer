@@ -7,6 +7,7 @@
 export interface ContainerRuntimeIdentity {
   id: string;
   healthy: boolean;
+  exit?: { reason: string; exitedAt: number };
 }
 
 interface RuntimeIdentityStorage {
@@ -32,6 +33,11 @@ export class CurrentContainerRuntimeIdentity {
 
   async markHealthy(runtime: ContainerRuntimeIdentity): Promise<void> {
     if (runtime.healthy === false) await this.storage.put(STORAGE_KEY, { ...runtime, healthy: true });
+  }
+
+  async markExited(runtime: ContainerRuntimeIdentity, exit: NonNullable<ContainerRuntimeIdentity["exit"]>): Promise<void> {
+    const current = await this.get();
+    if (current?.id === runtime.id) await this.storage.put(STORAGE_KEY, { ...current, exit });
   }
 
   async clear(runtime: ContainerRuntimeIdentity): Promise<void> {

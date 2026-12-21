@@ -17,6 +17,8 @@
 // WorkspaceRPC, so the wire stub exposes one stable surface while
 // the two halves stay internally separable.
 
+import type { RpcStub } from "@fungi.computer/capnweb";
+
 import type { ChangeCursor, ChangeEntry } from "@cloudflare/dofs";
 
 export interface SyncRPC {
@@ -45,7 +47,11 @@ export interface SyncRPC {
   //                       mirroring the same check on push.
   //
   // Per-file entries carry (hash, size) chunk lists; no bytes inline.
-  fetchChanges(input: { after?: ChangeCursor; ignore?: string[] }): Promise<{
+  fetchChanges(input: { after?: ChangeCursor; ignore?: string[]; flushOpenFiles?: true; holdWrites?: true }): Promise<{
+    /** Confirmation for a requested open-file checkpoint. */
+    openFilesFlushed?: true;
+    /** Holds filesystem mutations until this RPC capability is disposed. */
+    writeBarrier?: RpcStub<Disposable>;
     currentCursor: ChangeCursor;
     appliedPushCursor: ChangeCursor;
     stream: ReadableStream<ChangeEntry>;
