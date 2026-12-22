@@ -1,3 +1,5 @@
+import type { ContainerExitInfo } from "./container-lifecycle.js";
+
 // Durable identity for the currently-running container process.
 //
 // A WebSocket reconnect keeps this id. Starting a replacement process
@@ -7,6 +9,7 @@
 export interface ContainerRuntimeIdentity {
   id: string;
   healthy: boolean;
+  recoveredFrom?: ContainerExitInfo;
   exit?: { reason: string; exitedAt: number };
 }
 
@@ -25,8 +28,9 @@ export class CurrentContainerRuntimeIdentity {
     return (await this.storage.get<ContainerRuntimeIdentity>(STORAGE_KEY)) ?? null;
   }
 
-  async markStarted(healthy = false): Promise<ContainerRuntimeIdentity> {
-    const runtime = { id: crypto.randomUUID(), healthy };
+  async markStarted(healthy = false, recoveredFrom?: ContainerExitInfo): Promise<ContainerRuntimeIdentity> {
+    const runtime: ContainerRuntimeIdentity = { id: crypto.randomUUID(), healthy };
+    if (recoveredFrom) runtime.recoveredFrom = recoveredFrom;
     await this.storage.put(STORAGE_KEY, runtime);
     return runtime;
   }
@@ -38,6 +42,13 @@ export class CurrentContainerRuntimeIdentity {
   async markExited(runtime: ContainerRuntimeIdentity, exit: NonNullable<ContainerRuntimeIdentity["exit"]>): Promise<void> {
     const current = await this.get();
     if (current?.id === runtime.id) await this.storage.put(STORAGE_KEY, { ...current, exit });
+  }
+
+  async clearExit(runtime: ContainerRuntimeIdentity): Promise<void> {
+    const current = await this.get();
+    if (current?.id !== runtime.id || !current.exit) return;
+    delete current.exit;
+    await this.storage.put(STORAGE_KEY, current);
   }
 
   async clear(runtime: ContainerRuntimeIdentity): Promise<void> {

@@ -114,6 +114,7 @@ function machine(running, successfulLaunch = 2, exitOnProbe = false, saveWorkspa
   const events = [];
   let healthy = false;
   let startFailure;
+  let detachedMonitor = false;
   let ctx = {
     storage: {
       get: async (key) => values.get(key),
@@ -133,7 +134,8 @@ function machine(running, successfulLaunch = 2, exitOnProbe = false, saveWorkspa
         if (startFailure) {
           const reason = startFailure;
           startFailure = undefined;
-          throw new Error(reason);
+          this.running = reason.running;
+          throw new Error(reason.reason);
         }
         exited = Promise.withResolvers();
       },
@@ -142,7 +144,7 @@ function machine(running, successfulLaunch = 2, exitOnProbe = false, saveWorkspa
         events.push("destroy");
         files.clear();
         this.running = false;
-        exited.resolve();
+        if (!detachedMonitor) exited.resolve();
       },
       interceptOutboundHttp: async () => undefined,
       getTcpPort: () => ({
@@ -179,9 +181,10 @@ function machine(running, successfulLaunch = 2, exitOnProbe = false, saveWorkspa
   return {
     files, savedFiles, events, connect, host,
     writeOnStart(path, content) { startupWrites.set(path, content); },
-    failNextStart(reason) { startFailure = reason; },
+    failNextStart(reason, running = true) { startFailure = { reason, running }; },
+    stopWithoutExit(detach = false) { ctx.container.running = false; detachedMonitor = detach; },
     recover() { healthy = true; },
-    async crash(reason, runningLags = true) {
+    async crash(reason, runningLags = false) {
       if (!runningLags) ctx.container.running = false;
       exited.reject(new Error(reason));
       await flush();
@@ -239,15 +242,40 @@ test("concurrent cold dials can retry until one observes health", async () => {
   assert.equal(await host().discardForRestart(next.runtimeId), false);
 });
 
-test("an observed exit refuses replacement and preserves the attached unsaved files", async () => {
-  const { connect, files, events } = machine(true, 1, true);
-  files.set("/workspace/crash-draft", "draft before daemon exit");
-  await assert.rejects(connect(), { name: "WorkspaceTransportError" });
-  await assert.rejects(connect(), /exited.*Workspace.*save/iu);
-  assert.equal(files.get("/workspace/crash-draft"), "draft before daemon exit");
-  assert.deepEqual(events, []);
+test("a live guest survives a dropped monitor connection after reconstruction", async () => {
+  const f = machine(true, 1);
+  const before = await f.host().start({}, false);
+  f.files.set("/workspace/live-draft", "unsaved");
+  await f.crash("monitor connection dropped", true);
+  f.rebuild();
+  const after = await f.host().start({}, false);
+  assert.equal(after.runtimeId, before.runtimeId);
+  assert.equal(after.recoveredFrom, undefined);
+  assert.equal(f.files.get("/workspace/live-draft"), "unsaved");
+  assert.equal((await f.host().status()).running, true);
+  assert.deepEqual(f.events, []);
 });
 
+test("a stopped guest does not await a detached monitor during wake, state or Restart", { timeout: 2000 }, async () => {
+  const f = machine(true, 1);
+  const before = await f.host().start({}, false);
+  f.stopWithoutExit(true);
+  const after = await f.host().start({}, false);
+  assert.notEqual(after.runtimeId, before.runtimeId);
+  assert.equal((await f.host().status()).running, true);
+  f.stopWithoutExit(true);
+  assert.equal(await f.host().discardForRestart(after.runtimeId), true);
+  assert.notEqual((await f.host().start({}, false)).runtimeId, after.runtimeId);
+});
+
+test("only confirmed owner Restart may discard a never-healthy generation without saving", async () => {
+  const f = machine(false, 2, false, async () => { throw new Error("daemon never answers"); });
+  const first = await f.host().start({}, false);
+  assert.equal((await f.host().status()).healthy, false);
+  assert.equal(await f.host().discardForRestart(first.runtimeId), true);
+  assert.deepEqual(f.events, ["start", "destroy"]);
+  assert.equal((await f.host().status()).runtimeId, null);
+});
 
 test("explicit Restart keeps unsaved files when its Workspace save fails", async () => {
   const { files, events, host } = machine(true, 1, false, async () => {
@@ -261,17 +289,15 @@ test("explicit Restart keeps unsaved files when its Workspace save fails", async
 });
 
 
-test("an exit remains a save refusal after the container owner is reconstructed", async () => {
-  const f = machine(true);
-  const { runtimeId } = await f.host().start({}, false);
-  f.files.set("/workspace/crash-draft", "retained crash draft");
-  await f.crash("guest process exited", false);
+test("a stopped generation without a surviving exit report wakes after reconstruction", async () => {
+  const f = machine(true, 1);
+  const before = await f.host().start({}, false);
   f.rebuild();
-  assert.equal((await f.host().status()).runtimeId, runtimeId);
-  assert.equal((await f.host().exitInfo()).reason, "guest process exited");
-  await assert.rejects(f.host().start({}, false), /exited.*Workspace.*save/iu);
-  assert.equal(f.files.get("/workspace/crash-draft"), "retained crash draft");
-  assert.deepEqual(f.events, []);
+  f.stopWithoutExit();
+  const after = await f.host().start({}, false);
+  assert.notEqual(after.runtimeId, before.runtimeId);
+  assert.match(after.recoveredFrom.reason, /stopped without an exit report/iu);
+  assert.deepEqual(f.events, ["destroy", "start"]);
 });
 
 test("a cold launch failure keeps startup writes when its Workspace save fails", async () => {
@@ -362,7 +388,7 @@ test("an exit during the save refuses teardown and preserves its named reason", 
   });
   const { runtimeId } = await f.host().start({}, false);
   f.files.set("/workspace/last-draft", "draft at exit");
-  const refused = assert.rejects(f.host().discardForRestart(runtimeId), /exited.*Workspace.*save.*daemon crashed/iu);
+  const refused = assert.rejects(f.host().discardForRestart(runtimeId), /exited.*Workspace.*save/iu);
   await entered.promise;
   await f.crash("daemon crashed");
   release.resolve();
@@ -371,17 +397,21 @@ test("an exit during the save refuses teardown and preserves its named reason", 
   assert.deepEqual(f.events, []);
 });
 
-test("a failed start retains startup files and its cause across reconstruction", async () => {
-  const f = machine(false);
+test("a failed start keeps its generation until confirmed owner Restart", async () => {
+  const f = machine(false, 2, false, async () => { throw new Error("Workspace snapshot is unavailable"); });
   f.writeOnStart("/workspace/partial-launch", "partial launch draft");
   f.failNextStart("container launch denied");
-  await assert.rejects(f.host().start({}, false), /container launch denied/u);
+  await assert.rejects(f.host().start({}, false), /platform refused to start/u);
+  const before = (await f.host().status()).runtimeId;
   f.rebuild();
-  await assert.rejects(f.host().start({}, false), /Workspace.*save.*Launch failed: container launch denied/u);
+  const after = await f.host().start({}, false);
+  assert.equal(after.runtimeId, before);
   assert.equal(f.files.get("/workspace/partial-launch"), "partial launch draft");
   assert.deepEqual(f.events, ["start"]);
+  assert.equal(await f.host().discardForRestart(before), true);
+  assert.equal(f.files.has("/workspace/partial-launch"), false);
+  assert.deepEqual(f.events, ["start", "destroy"]);
 });
-
 
 test("a cold backend refuses before calling a destructive host restart", async () => {
   const files = new Map();
@@ -413,4 +443,69 @@ test("a cold backend refuses before calling a destructive host restart", async (
   await assert.rejects(backend.connect(), { code: "computer_unresponsive", runtimeId: "cold-guest" });
   assert.equal(restarts, 0);
   assert.equal(files.get("/workspace/startup"), "unsaved startup write");
+});
+
+for (const reconstructed of [false, true]) {
+  test(`an exited Computer wakes from its saved Workspace${reconstructed ? " after reconstruction" : " on next use"}`, async () => {
+    const f = machine(false, 1, false, async () => { throw new Error("An exited guest cannot save"); });
+    const before = await f.host().start({}, false);
+    f.files.set("/workspace/unsaved", "lost with the exited runtime");
+    await f.crash("container exited with code 137", false);
+    if (reconstructed) f.rebuild();
+    const after = await f.host().start({}, false);
+    assert.notEqual(after.runtimeId, before.runtimeId);
+    assert.equal((await f.host().status()).running, true);
+    assert.match(after.recoveredFrom.reason, /code 137/iu);
+    f.rebuild();
+    assert.match((await f.host().start({}, false)).recoveredFrom.reason, /code 137/iu);
+    assert.deepEqual(f.events, ["start", "destroy", "start"]);
+  });
+}
+
+test("owner Restart after an exit clears only that generation without attempting an impossible save", async () => {
+  const f = machine(false, 1, false, async () => { throw new Error("An exited guest cannot save"); });
+  const before = await f.host().start({}, false);
+  await f.crash("guest OOM", false);
+  assert.equal(await f.host().discardForRestart(before.runtimeId), true);
+  const after = await f.host().start({}, false);
+  assert.notEqual(after.runtimeId, before.runtimeId);
+  assert.match(after.recoveredFrom.reason, /guest OOM/iu);
+  assert.equal(await f.host().discardForRestart(before.runtimeId), false);
+});
+
+test("a failed launch can start again after reconstruction and names the previous failure", async () => {
+  const f = machine(false, 1);
+  f.failNextStart("platform refused launch", false);
+  await assert.rejects(f.host().start({}, false), /platform refused to start/u);
+  f.rebuild();
+  const after = await f.host().start({}, false);
+  assert.ok(after.runtimeId);
+  assert.match(after.recoveredFrom.reason, /platform refused launch/iu);
+});
+
+test("an exited cold readiness failure wakes instead of retaining a dead generation", async () => {
+  const f = machine(false, 2);
+  await assert.rejects(f.connect(), { code: "computer_unresponsive" });
+  const before = await f.host().status();
+  await f.crash("daemon exited during cold readiness", false);
+  const after = await f.host().start({}, false);
+  assert.notEqual(after.runtimeId, before.runtimeId);
+  assert.match(after.recoveredFrom.reason, /cold readiness/iu);
+});
+
+test("owner Restart recovers even after two failed launches without a monitor", async () => {
+  const f = machine(false, 1);
+  for (const reason of ["launch denied once", "launch denied twice"]) {
+    f.failNextStart(reason, false);
+    await assert.rejects(f.host().start({}, false), (cause) => {
+      assert.match(cause.message, /platform refused to start/u);
+      assert.equal(cause.cause.message, reason);
+      return true;
+    });
+  }
+  const before = await f.host().status();
+  assert.equal(await f.host().discardForRestart(before.runtimeId), true);
+  const after = await f.host().start({}, false);
+  assert.notEqual(after.runtimeId, before.runtimeId);
+  assert.match(after.recoveredFrom.reason, /launch denied twice/u);
 });

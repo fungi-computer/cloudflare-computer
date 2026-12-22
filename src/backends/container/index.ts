@@ -19,6 +19,8 @@ export {
 } from "./cloudflare-container.js";
 export {
   type IWorkspaceContainerAPI,
+  type ContainerRuntimeInfo,
+  type ContainerExitInfo,
   type WorkspaceContainerOptions,
   WorkspaceContainerAPI,
   type WorkspaceRef,

@@ -415,7 +415,7 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
     if (!reconnecting)
       throw new ComputerUnresponsiveError(
         runtimeId, lastError,
-        `The Computer did not finish starting. Its files could not be saved, so it was not restarted. ${describeError(lastError)}`,
+        "The Computer did not finish starting. Choose Restart to try a fresh Computer; this one has not received your Workspace files.",
       );
     const current = await host.status().catch(() => null);
     if (!current || (current.running && current.runtimeId === runtimeId && current.healthy))

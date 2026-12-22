@@ -38,8 +38,9 @@ interface ContainerLifecycleState {
   // generation N cannot leak into generation N+1.
   expectedExitGeneration: number | null;
   // Resolves once the *current* generation's monitor handler has
-  // run to completion. destroyContainerExpectingExit awaits this
-  // so the expected-exit log is emitted before any subsequent
+  // run to completion. Intentional teardown waits at most one second,
+  // and a stopped guest supersedes a detached monitor without waiting.
+  // A settled monitor emits its expected-exit log before subsequent
   // installContainerMonitor bumps the generation out from under
   // the in-flight handler. Null between generations and before
   // the first install.
@@ -108,8 +109,8 @@ export function installContainerMonitor(
   // continues. Both branches feed into recordExit which never
   // throws, so the wrapper itself resolves rather than rejecting.
   state.currentMonitorSettled = monitorPromise.then(
-    () => recordExit(state, generation, undefined, onExit),
-    (error) => recordExit(state, generation, error, onExit),
+    () => recordExit(state, container, generation, undefined, onExit),
+    (error) => recordExit(state, container, generation, error, onExit),
   );
 }
 
@@ -130,6 +131,15 @@ export async function destroyContainerExpectingExit(
   container: ContainerHandle,
 ): Promise<void> {
   const state = getContainerLifecycle(ctx);
+  if (!container.running) {
+    // A detached monitor can stay pending after an actual exit. Supersede its
+    // handler before cleanup; never let it hold the transition for a dead guest.
+    state.currentGeneration += 1;
+    state.currentMonitorSettled = null;
+    state.expectedExitGeneration = null;
+    await container.destroy();
+    return;
+  }
   state.expectedExitGeneration = state.currentGeneration;
   // Capture the current generation's monitor wrapper BEFORE the
   // destroy. A subsequent installContainerMonitor reassigns
@@ -144,7 +154,14 @@ export async function destroyContainerExpectingExit(
   // platform settles monitor() asynchronously relative to
   // destroy(); without this await the next install supersedes the
   // pending handler and recordExit drops the write as stale.
-  if (settled) await settled;
+  if (settled) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([settled, new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 1_000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
 }
 
 // Reset state for a ctx. Test-only escape hatch; the production
@@ -155,6 +172,7 @@ export function resetContainerLifecycleForTests(ctx: DurableObjectState): void {
 
 async function recordExit(
   state: ContainerLifecycleState,
+  container: ContainerHandle,
   generation: number,
   error: unknown,
   onExit?: () => void | Promise<void>,
@@ -164,6 +182,11 @@ async function recordExit(
   // mutate `exit`. Log nothing on a stale exit — the operator
   // already saw the live generation's exit when it happened.
   if (generation !== state.currentGeneration) return;
+  if (container.running) {
+    state.exit = null;
+    console.warn({ message: "workspace.container.monitor_disconnected", running: true });
+    return;
+  }
   const expected = state.expectedExitGeneration === generation;
   // Consume the expected mark so a later spurious monitor
   // resolution (e.g. an idempotent arm against the same
