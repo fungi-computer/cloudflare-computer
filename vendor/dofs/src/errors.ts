@@ -31,6 +31,11 @@ export function createWorkspaceError(
   return error;
 }
 
+/** Whether an error is about a path, and not a store that failed. */
+export function isWorkspaceError(error: unknown): error is WorkspaceFsError {
+  return error instanceof Error && error.name === "WorkspaceFsError";
+}
+
 export function invalidPath(path: string, reason: string): WorkspaceFsError {
   return createWorkspaceError("EINVAL", `Invalid path (${reason})`, path);
 }

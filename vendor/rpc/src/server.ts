@@ -27,7 +27,7 @@ import {
 import { newWebSocketRpcSession, nodeHttpBatchRpcResponse, RpcStub, RpcTarget } from "@fungi.computer/capnweb";
 
 import { trackStub, untrackStub } from "./debug.js";
-import type { ExecEvent, ShellRPC, SyncRPC, WorkspaceRPC } from "./interface.js";
+import type { ExecEvent, LeftBehind, ShellRPC, SyncRPC, UnplacedFiles, UnsavedFiles, WorkspaceRPC } from "./interface.js";
 
 // Subset of computerd's Runner that the shell server needs. Defining
 // the shape here (instead of importing the concrete class) keeps
@@ -63,6 +63,14 @@ export interface ServerOptions {
   canBlockWrites?: boolean;
   ignore?: string[];
   /**
+   * Optional hook fired inside the SyncRPC `push` handler, right before a
+   * batch with entries is applied. Used by computerd to take in what changed on
+   * disk since the last save, so the batch meets it here and the pusher wins on
+   * both sides. An error refuses the push: applied over a change nobody has
+   * read, the two sides could stay different.
+   */
+  beforeApply?: () => void | Promise<void>;
+  /**
    * Optional hook fired inside the SyncRPC `push` handler, right
    * after a successful peer batch has been committed. Resolved
    * before `push()` returns to the caller. Used by computerd to settle
@@ -71,7 +79,8 @@ export interface ServerOptions {
    *
    * Errors are caught and logged — the push itself already
    * succeeded; the caller should not see a flush failure as a
-   * push failure.
+   * push failure. What the disk could not take must be named by
+   * the next `beforeFetch`, so that the save reports it.
    */
   afterApply?: () => void | Promise<void>;
   /**
@@ -80,15 +89,16 @@ export interface ServerOptions {
    * will see. Resolved before any entries stream. Used by computerd to
    * settle the userspace shim's disk→VFS reconcile so a
    * `Workspace.pull()` issued right after `shell.exec` returns the
-   * files the exec'd process wrote, without waiting on the shim's
-   * periodic poll.
+   * files the exec'd process wrote. `last` says that the caller asked for a
+   * flush confirmation: it may destroy this side after the fetch.
    *
    * Fires on every fetch, including ones that would otherwise
    * stream zero entries — the hook is what produces the entries in
    * the first place. A failed reconcile refuses the snapshot so a caller
-   * cannot mistake an incomplete file save for a completed one.
+   * cannot mistake an incomplete file save for a completed one. Entries it
+   * could not include are returned, and travel with the snapshot.
    */
-  beforeFetch?: () => void | Promise<void>;
+  beforeFetch?: (request: { last: boolean }) => void | Promise<LeftBehind | void>;
 }
 
 class WriteBarrierServer extends RpcTarget implements Disposable {
@@ -104,7 +114,7 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
   constructor(
     private readonly db: Database,
     private readonly options: Required<Pick<ServerOptions, "ignore">> &
-      Pick<ServerOptions, "afterApply" | "beforeFetch" | "canBlockWrites">,
+      Pick<ServerOptions, "beforeApply" | "afterApply" | "beforeFetch" | "canBlockWrites">,
   ) {
     super();
     trackStub(this);
@@ -144,6 +154,7 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
     // local writes: bump rev through the normal apply path,
     // leave pushRev untouched so the outbound sync loop
     // ships them upstream on the next tick.
+    if (entries.length > 0) await this.options.beforeApply?.();
     assertWorkspaceWritesAvailable(this.db);
     const isPeer = input.senderRev > 0;
     // Wrap the whole batch in a single transactionSync so a
@@ -169,7 +180,12 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
         // Settle hook failures must not surface as push failures —
         // the entries are already committed. Log so the operator
         // notices a wedged shim, then return success.
-        console.warn("[SyncRPCServer] afterApply hook failed:", err);
+        // A file error's message quotes a person's path, so only its code is logged.
+        const code = (err as { code?: unknown } | null)?.code;
+        console.warn(
+          "[SyncRPCServer] afterApply hook failed:",
+          typeof code === "string" ? code : err instanceof Error ? err.name : "unknown",
+        );
       }
     }
     return {
@@ -181,13 +197,15 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
   async fetchChanges(input: { after?: ChangeCursor; ignore?: string[]; flushOpenFiles?: true; holdWrites?: true }): Promise<{
     openFilesFlushed?: true;
     writeBarrier?: RpcStub<Disposable>;
+    unsavedFiles?: UnsavedFiles;
+    unplacedFiles?: UnplacedFiles;
     currentCursor: ChangeCursor;
     appliedPushCursor: ChangeCursor;
     stream: ReadableStream<ChangeEntry>;
   }> {
     if (input.holdWrites === true && this.options.canBlockWrites === false)
       throw new Error("This Computer cannot pause file writes safely; Restart was refused");
-    if (this.options.beforeFetch !== undefined) await this.options.beforeFetch();
+    const left = await this.options.beforeFetch?.({ last: input.flushOpenFiles === true });
     flushWriteBuffersSync(this.db, Date.now);
     const after = input.after ?? { rev: 0, path: null };
     const ignore =
@@ -202,6 +220,8 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
       ),
     };
     if (input.flushOpenFiles === true) snapshot.openFilesFlushed = true;
+    if (left && left.unsavedFiles.total > 0) snapshot.unsavedFiles = left.unsavedFiles;
+    if (left && left.unplacedFiles.total > 0) snapshot.unplacedFiles = left.unplacedFiles;
     if (input.holdWrites === true)
       snapshot.writeBarrier = new RpcStub(new WriteBarrierServer(blockWorkspaceWrites(this.db)));
     return snapshot;
@@ -328,6 +348,7 @@ export function createSyncServer(db: Database, options: ServerOptions = {}): Syn
   return new SyncRPCServer(db, {
     ignore: options.ignore ?? [],
     canBlockWrites: options.canBlockWrites,
+    beforeApply: options.beforeApply,
     afterApply: options.afterApply,
     beforeFetch: options.beforeFetch,
   });

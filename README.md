@@ -481,6 +481,15 @@ and clears the unrecoverable intent so new work is not blocked. The library
 does not own your DO's alarm. See `SyncRetryScheduler`, `SyncRetryIntent`,
 and `SyncRetryOptions` in the package exports.
 
+### What a pull leaves out
+
+A backend may be unable to include some files in a pull. `onPulled` is told after
+every completed pull, with `unsavedFiles` (the first 20 paths and the count of
+all) or `undefined` when nothing was left out. `failed` counts those the backend
+itself could not store, rather than files that are too large, unreadable or in
+conflict: do not stop a backend that reports any. The paths are the user's own file
+names, so do not log them.
+
 ### Observability
 
 Pass an `observer` to the `Workspace` constructor to receive one span
@@ -543,3 +552,9 @@ owner checks `assertHeld()` immediately before destruction and disposes the
 checkpoint on success, refusal and failure. `Workspace.blockWrites()` obtains
 that capability through the maintained RPC transport; open buffers flush before
 the hold, and loss of its connection invalidates the checkpoint.
+
+`Workspace.push(id, { signal })` and `Workspace.pull(id, { signal })` cancel
+local sync waits and release their place in the backend mutation FIFO. The
+signal stays local; the guest receives only its existing sync request shape.
+Cancelled streams release their readers, and late responses cannot advance
+watermarks or apply entries. Calls without a signal keep their existing behavior.

@@ -21,6 +21,42 @@ import type { RpcStub } from "@fungi.computer/capnweb";
 
 import type { ChangeCursor, ChangeEntry } from "@cloudflare/dofs";
 
+/**
+ * Entries under the shared folder that a snapshot could not include. Paths are
+ * the person's own file names: show them to their owner, never log them.
+ */
+export interface UnsavedFiles {
+  /** The first ones by name, at most `UNSAVED_PATHS_MAX`; a folder ends in "/". */
+  paths: string[];
+  /** All of them, listed or not. */
+  total: number;
+  /**
+   * How many of `total` the backend itself failed to store: not too large, not
+   * unreadable, not in conflict. Absent when none. A host that is about to stop
+   * the backend must treat such a snapshot as a failed save.
+   */
+  failed?: number;
+}
+
+/**
+ * Files the snapshot does include, but that the backend could not put on its own
+ * disk, for example because it is full. Nothing is lost with them. Paths are as
+ * in {@link UnsavedFiles}.
+ */
+export interface UnplacedFiles {
+  paths: string[];
+  total: number;
+}
+
+/** What one settle of the backend's disk left behind; a `total` of 0 is nothing. */
+export interface LeftBehind {
+  unsavedFiles: UnsavedFiles;
+  unplacedFiles: UnplacedFiles;
+}
+
+/** How many unsaved paths one snapshot names. */
+export const UNSAVED_PATHS_MAX = 20;
+
 export interface SyncRPC {
   // DO → container. Stream a coalesced batch of changes. Bytes are
   // not inline: the DO sends ChangeEntry records with chunk hashes,
@@ -52,6 +88,10 @@ export interface SyncRPC {
     openFilesFlushed?: true;
     /** Holds filesystem mutations until this RPC capability is disposed. */
     writeBarrier?: RpcStub<Disposable>;
+    /** What the snapshot leaves out, when there is anything. */
+    unsavedFiles?: UnsavedFiles;
+    /** What the backend's own disk could not take, when there is anything. */
+    unplacedFiles?: UnplacedFiles;
     currentCursor: ChangeCursor;
     appliedPushCursor: ChangeCursor;
     stream: ReadableStream<ChangeEntry>;

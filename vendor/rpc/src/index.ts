@@ -19,7 +19,11 @@ export type {
   ExecEvent,
   ShellRPC,
   SyncRPC,
+  LeftBehind,
+  UnplacedFiles,
+  UnsavedFiles,
   WireError,
   WireErrorCode,
   WorkspaceRPC,
 } from "./interface.js";
+export { UNSAVED_PATHS_MAX } from "./interface.js";

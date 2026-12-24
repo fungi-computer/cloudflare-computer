@@ -15,8 +15,8 @@ export interface WorkspaceWriteBarrier extends Disposable {
 }
 
 import type { RpcStub } from "@fungi.computer/capnweb";
-import type { ShellRPC } from "@cloudflare/computer-rpc";
-import { pullOnce, pushOnce, reconcileWatermarks } from "@cloudflare/computer-rpc/driver";
+import type { ShellRPC, UnplacedFiles, UnsavedFiles } from "@cloudflare/computer-rpc";
+import { pullOnce, pushOnce, reconcileWatermarks, waitForSync } from "@cloudflare/computer-rpc/driver";
 import {
   type ApplyResult,
   Database,
@@ -114,6 +114,15 @@ const DEFAULT_RETRY_MAX_ATTEMPTS = 5;
 // no frame reached the peer.
 type BackendRetryPolicy = "always" | "pre-dispatch";
 
+/** What one completed pull left behind on its backend. */
+export interface WorkspacePulled {
+  backend: string;
+  runtimeId: string | undefined;
+  unsavedFiles: UnsavedFiles | undefined;
+  /** Pulled whole, but missing from the backend's own disk. */
+  unplacedFiles: UnplacedFiles | undefined;
+}
+
 export interface WorkspaceOptions {
   // Local store backing this Workspace. In a Durable Object, pass
   // `ctx.storage`; in tests, pass a SQLiteTestStorage from
@@ -156,6 +165,13 @@ export interface WorkspaceOptions {
   // Object at intent.notBefore to call retryPendingSync(backend).
   retryScheduler?: SyncRetryScheduler;
   retry?: SyncRetryOptions;
+
+  /**
+   * Told after every completed pull, whoever asked for it, what the backend
+   * could not include. `undefined` means it reported nothing left out. A throw
+   * fails the pull.
+   */
+  onPulled?: (pull: WorkspacePulled) => void;
 
   // Optional git client factory. Omit it to keep the default
   // Workspace graph free of isomorphic-git; pass createGitClient()
@@ -250,6 +266,7 @@ export class Workspace {
   readonly #callableBackendIds: Set<string>;
   readonly #defaultBackendId: string | undefined;
   readonly #observer: WorkspaceObserver;
+  readonly #onPulled: WorkspaceOptions["onPulled"];
   readonly #now: () => number;
   readonly #retryScheduler: SyncRetryScheduler | undefined;
   readonly #retryInitialDelayMs: number;
@@ -370,6 +387,7 @@ export class Workspace {
     }
     this.#defaultBackendId = registered[0]?.id;
     this.#observer = options.observer ?? noopObserver;
+    this.#onPulled = options.onPulled;
     this.#mounts = buildMountRegistry(options.mounts, {
       sessionId: options.sessionId,
       vfs: () => this.provider(),
@@ -590,7 +608,8 @@ export class Workspace {
   // Both methods emit a `workspace.sync.push` / `workspace.sync.pull`
   // span on the configured observer, tagged with the resolved
   // backend id and the entry count.
-  push(id?: string): Promise<number> {
+  push(id?: string, options: { signal?: AbortSignal } = {}): Promise<number> {
+    options.signal?.throwIfAborted();
     return this.#serialize(id, (resolvedId) =>
       withSpan(
         this.#observer,
@@ -605,13 +624,14 @@ export class Workspace {
             // keep calling push() unconditionally without paying
             // for it.
             if (handle.sync === "none") return 0;
-            return pushOnce(this.#db, handle.rpc.sync, resolvedId);
-          });
+            return pushOnce(this.#db, handle.rpc.sync, resolvedId, options);
+          }, "always", options.signal);
         },
         (span, outcome) => {
           if (outcome.ok) span.setAttribute("workspace.sync.pushed", outcome.value);
         },
       ),
+      options.signal,
     );
   }
 
@@ -658,8 +678,8 @@ export class Workspace {
   }
 
   /** A teardown checkpoint requests confirmation that open-file buffers were flushed. */
-  pull(id?: string, options: { flushOpenFiles?: true } = {}): Promise<ApplyResult> {
-    return this.#serialize(id, (resolvedId) => this.#pullResolved(resolvedId, undefined, options));
+  pull(id?: string, options: { flushOpenFiles?: true; signal?: AbortSignal } = {}): Promise<ApplyResult> {
+    return this.#serialize(id, (resolvedId) => this.#pullResolved(resolvedId, undefined, options), options.signal);
   }
 
   /**
@@ -729,7 +749,7 @@ export class Workspace {
     });
   }
 
-  #pullResolved(resolvedId: string | undefined, expectedRuntimeId?: string, options: { flushOpenFiles?: true } = {}): Promise<ApplyResult> {
+  #pullResolved(resolvedId: string | undefined, expectedRuntimeId?: string, options: { flushOpenFiles?: true; signal?: AbortSignal } = {}): Promise<ApplyResult> {
     return withSpan(
       this.#observer,
       "workspace.sync.pull",
@@ -743,8 +763,15 @@ export class Workspace {
             assertExecutionRuntime("post-command sync", expectedRuntimeId, handle.runtimeId);
           }
           if (handle.sync === "none") return { applied: 0, skipped: [] };
-          return pullOnce(this.#db, handle.rpc.sync, resolvedId, options);
-        });
+          const result = await pullOnce(this.#db, handle.rpc.sync, resolvedId, options);
+          this.#onPulled?.({
+            backend: resolvedId,
+            runtimeId: handle.runtimeId,
+            unsavedFiles: result.unsavedFiles,
+            unplacedFiles: result.unplacedFiles,
+          });
+          return result;
+        }, "always", options.signal);
       },
       (span, outcome) => {
         if (!outcome.ok) return;
@@ -812,14 +839,17 @@ export class Workspace {
     operation: string,
     op: (handle: BackendHandle) => Promise<T>,
     policy: BackendRetryPolicy = "always",
+    signal?: AbortSignal,
   ): Promise<T> {
     let firstError: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
       let handle: BackendHandle | undefined;
       try {
-        handle = await this.#handleFor(id);
+        signal?.throwIfAborted();
+        handle = await this.#handleFor(id, signal);
         return await op(handle);
       } catch (error) {
+        signal?.throwIfAborted();
         if (!isWorkspaceTransportFailure(error)) {
           if (firstError !== undefined && (error as { code?: unknown })?.code === "EEXEC_LOST") {
             throw Object.assign(
@@ -876,14 +906,13 @@ export class Workspace {
   #serialize<T>(
     id: string | undefined,
     fn: (resolvedId: string | undefined) => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
     const resolved = this.#resolveBackendId(id);
     const slot = resolved ?? "";
     const tail = this.#mutationTails.get(slot) ?? Promise.resolve();
-    const run = tail.then(
-      () => fn(resolved),
-      () => fn(resolved),
-    );
+    const start = () => { signal?.throwIfAborted(); return fn(resolved); };
+    const run = tail.then(start, start);
     this.#mutationTails.set(
       slot,
       run.then(
@@ -891,7 +920,7 @@ export class Workspace {
         () => undefined,
       ),
     );
-    return run;
+    return waitForSync(run, signal);
   }
 
   // Resolve an exec / push / pull caller's id argument to a
@@ -1057,15 +1086,16 @@ export class Workspace {
   // Lazy backend connect. Concurrent callers for the same id
   // share one in-flight promise. The resolved handle is cached
   // until close() or the backend's `closed` promise fires.
-  #handleFor(id: string): Promise<BackendHandle> {
+  #handleFor(id: string, signal?: AbortSignal): Promise<BackendHandle> {
+    signal?.throwIfAborted();
     const cached = this.#handles.get(id);
     if (cached !== undefined) return Promise.resolve(cached);
     const disconnecting = this.#disconnecting.get(id);
     if (disconnecting !== undefined) {
-      return disconnecting.then(() => this.#handleFor(id));
+      return waitForSync(disconnecting, signal).then(() => this.#handleFor(id, signal));
     }
     const inflight = this.#connecting.get(id);
-    if (inflight !== undefined) return inflight;
+    if (inflight !== undefined) return waitForSync(inflight, signal);
     const backend = this.#backendsById.get(id);
     if (backend === undefined) {
       return Promise.reject(new Error(`Workspace: no backend with id ${JSON.stringify(id)}`));
@@ -1075,17 +1105,14 @@ export class Workspace {
     promise = (async () => {
       let handle: BackendHandle | undefined;
       try {
+        // The Workspace owns this shared connect; a caller owns only its wait.
         handle = await withSpan(
           this.#observer,
           "workspace.connect",
           { "workspace.backend.id": id, "workspace.backend.type": backend.type },
-          () =>
-            backend.connect({
-              db: this.#db,
-              fs: this.#fs,
-              git: this.#gitFactory ? this.git : DISABLED_GIT_CLIENT,
-              artifacts: this.#artifacts,
-            }),
+          () => backend.connect({ db: this.#db, fs: this.#fs,
+            git: this.#gitFactory ? this.git : DISABLED_GIT_CLIENT,
+            artifacts: this.#artifacts }),
         );
         if (generation !== this.#connectionGeneration) {
           throw new Error(`Workspace closed while backend ${JSON.stringify(id)} was connecting.`);
@@ -1138,7 +1165,7 @@ export class Workspace {
       if (this.#connecting.get(id) === promise) this.#connecting.delete(id);
     });
     this.#connecting.set(id, promise);
-    return promise;
+    return waitForSync(promise, signal);
   }
 
   // Per-backend CommandExecutor, constructed on demand. Exec keeps

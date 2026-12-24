@@ -11,7 +11,7 @@
 
 import {
   type ApplyResult,
-  applyChanges,
+  applyChangesSync,
   assertAppliedPushCursor,
   type ChangeCursor,
   type ChangeEntry,
@@ -30,7 +30,14 @@ import {
   writeWatermark,
 } from "@cloudflare/dofs";
 
-import type { SyncRPC } from "./interface.js";
+import type { SyncRPC, UnplacedFiles, UnsavedFiles } from "./interface.js";
+
+/** One pull: what was applied, and what the remote could not include. */
+export interface PullResult extends ApplyResult {
+  unsavedFiles?: UnsavedFiles;
+  /** Pulled whole, but missing from the remote's own disk. */
+  unplacedFiles?: UnplacedFiles;
+}
 
 function hex(bytes: Uint8Array): string {
   let s = "";
@@ -44,6 +51,55 @@ function hex(bytes: Uint8Array): string {
 function maybeDispose(value: unknown): void {
   const d = (value as { [Symbol.dispose]?: () => void } | null | undefined)?.[Symbol.dispose];
   if (typeof d === "function") d.call(value);
+}
+
+/** Cancel local sync waits without leaving a late RPC result owned by nobody. */
+export function waitForSync<T>(
+  pending: T | PromiseLike<T>,
+  signal?: AbortSignal,
+  releaseLate: (value: T) => void = maybeDispose,
+): Promise<T> {
+  if (signal === undefined) return Promise.resolve(pending);
+  return new Promise<T>((resolve, reject) => {
+    let cancelled = false;
+    const abort = () => {
+      cancelled = true;
+      signal.removeEventListener("abort", abort);
+      reject(signal.reason);
+      try { maybeDispose(pending); }
+      catch (cause) { console.error("Could not release a cancelled sync RPC", cause); }
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    void Promise.resolve(pending).then((value) => {
+      signal.removeEventListener("abort", abort);
+      if (cancelled) {
+        try { releaseLate(value); }
+        catch (cause) { console.error("Could not release a late cancelled sync result", cause); }
+      } else resolve(value);
+    }, (cause) => {
+      signal.removeEventListener("abort", abort);
+      if (!cancelled) reject(cause);
+    });
+  });
+}
+
+function cancelSyncStream(stream: ReadableStream<unknown>, reason: unknown): void {
+  void stream.cancel(reason).catch((cause) => {
+    console.error("Could not cancel an abandoned sync stream", cause);
+  });
+}
+
+async function readSync<T>(reader: ReadableStreamDefaultReader<T>, signal?: AbortSignal): Promise<ReadableStreamReadResult<T>> {
+  const abort = () => {
+    void reader.cancel(signal?.reason).catch((cause) => {
+      console.error("Could not cancel a sync reader", cause);
+    });
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) abort();
+  try { return await waitForSync(reader.read(), signal); }
+  finally { signal?.removeEventListener("abort", abort); }
 }
 
 // Soft cap on entries processed per batch in pullOnce. Each batch
@@ -72,8 +128,8 @@ export async function pullOnce(
   db: Database,
   remote: SyncRPC,
   backend?: string,
-  options: { flushOpenFiles?: true } = {},
-): Promise<ApplyResult> {
+  options: { flushOpenFiles?: true; signal?: AbortSignal } = {},
+): Promise<PullResult> {
   // Delegate to the inner implementation with retried=false. See
   // pullOnceImpl for the fetchChanges round trip, invariant check,
   // reset-and-retry path, and batched apply loop.
@@ -90,8 +146,11 @@ async function pullOnceImpl(
   remote: SyncRPC,
   backend: string | undefined,
   retried: boolean,
-  options: { flushOpenFiles?: true },
-): Promise<ApplyResult> {
+  options: { flushOpenFiles?: true; signal?: AbortSignal },
+): Promise<PullResult> {
+  const signal = options.signal;
+  signal?.throwIfAborted();
+  await pushWhatIsOwed(db, remote, backend, signal);
   const after = readFetchCursor(db, backend);
   const localPushRev = readWatermark(db, "pushRev", backend);
   // fetchChanges hands back the remote's currentCursor (cursor we
@@ -108,11 +167,16 @@ async function pullOnceImpl(
   // invariant trip, and any throw inside the batch loop. Disposing the
   // envelope tears down the contained stream stub, releasing the
   // remote iterator.
-  const fetchResult = await remote.fetchChanges({ after, ...options });
+  const input: Parameters<SyncRPC["fetchChanges"]>[0] = { after };
+  if (options.flushOpenFiles === true) input.flushOpenFiles = true;
+  const fetchResult = await waitForSync(remote.fetchChanges(input), signal, (late) => {
+    cancelSyncStream(late.stream, signal?.reason);
+    maybeDispose(late);
+  });
   try {
     if (options.flushOpenFiles === true && fetchResult.openFilesFlushed !== true) {
       const failure = new Error("The Computer could not confirm that its open files were saved");
-      await fetchResult.stream.cancel(failure);
+      await waitForSync(fetchResult.stream.cancel(failure), signal);
       throw failure;
     }
     const { currentCursor, appliedPushCursor } = fetchResult;
@@ -150,7 +214,7 @@ async function pullOnceImpl(
       // and its query results sit in memory until GC. Cancel is
       // best-effort: a real envelope may have already torn the stream
       // down before we get here.
-      await fetchResult.stream.cancel().catch(() => {});
+      await waitForSync(fetchResult.stream.cancel().catch(() => {}), signal);
       // Surface the divergence at debug level so an operator with
       // log access can spot a persistently broken remote. We do not
       // throw: a one-shot divergence is normal after a computerd restart
@@ -169,6 +233,7 @@ async function pullOnceImpl(
       });
       if (pushDiverged) {
         writeWatermark(db, "pushRev", 0, backend);
+        writeWatermark(db, "pushOwed", 1, backend);
       }
       if (fetchDiverged) {
         writeFetchCursor(db, { rev: 0, path: null }, backend);
@@ -188,7 +253,7 @@ async function pullOnceImpl(
     // trip still disposes the envelope.
     assertAppliedPushCursor(appliedPushCursor, { rev: localPushRev, path: null });
     if (cursorComplete(after, currentCursor)) {
-      return { applied: 0, skipped: [] };
+      return withLeftBehind({ applied: 0, skipped: [] }, fetchResult);
     }
 
     const reader = fetchResult.stream.getReader();
@@ -202,7 +267,7 @@ async function pullOnceImpl(
         const wantedHashes: Uint8Array[] = [];
         const seenHash = new Set<string>();
         while (batch.length < PULL_BATCH_SIZE) {
-          const { value, done } = await reader.read();
+          const { value, done } = await readSync(reader, signal);
           if (done) {
             streamDone = true;
             break;
@@ -224,7 +289,7 @@ async function pullOnceImpl(
         // the receiver already holds (or the remote doesn't have) are
         // skipped, so the per-batch network cost is bounded.
         if (wantedHashes.length > 0) {
-          const haveSubset = await remote.hasObjects(wantedHashes);
+          const haveSubset = await waitForSync(remote.hasObjects(wantedHashes), signal);
           const remoteHasLocally = new Set<string>();
           for (const h of haveSubset) remoteHasLocally.add(hex(h));
           const localHave = new Set(hasObjects(db, wantedHashes).map(hex));
@@ -236,11 +301,11 @@ async function pullOnceImpl(
             // Bare ReadableStream return — no envelope to dispose,
             // capnweb releases the stream stub when the stream itself
             // closes. The reader-loop below drains to completion.
-            const bytesStream = await remote.fetchObjects(missing);
+            const bytesStream = await waitForSync(remote.fetchObjects(missing), signal, (late) => cancelSyncStream(late, signal?.reason));
             const bytesReader = bytesStream.getReader();
             try {
               while (true) {
-                const { value, done } = await bytesReader.read();
+                const { value, done } = await readSync(bytesReader, signal);
                 if (done) break;
                 stageBlob(db, value.hash, value.bytes, Date.now());
               }
@@ -250,7 +315,8 @@ async function pullOnceImpl(
           }
         }
 
-        const batchResult = await applyChanges(db, batch, new Map(), {
+        signal?.throwIfAborted();
+        const batchResult = applyChangesSync(db, batch, new Map(), {
           source: "upstream",
           backend,
         });
@@ -277,11 +343,54 @@ async function pullOnceImpl(
     // fetchChanges() is snapshot-bounded by currentCursor, so this
     // final drain marker cannot skip beyond any per-batch cursor written
     // above.
+    signal?.throwIfAborted();
     writeFetchCursorIfAhead(db, currentCursor, backend);
-    return { applied: totalApplied, skipped: totalSkipped };
+    return withLeftBehind({ applied: totalApplied, skipped: totalSkipped }, fetchResult);
   } finally {
     maybeDispose(fetchResult);
   }
+}
+
+// Fungi local change: a remote that lost what we pushed fills its new store from
+// its disk, which may hold half of a file its predecessor was writing. Our whole
+// version goes there first. While that fails nothing is pulled, and every later
+// pull tries it again. A remote that never had our changes is not such a one:
+// what it made since is its own newer work.
+async function pushWhatIsOwed(
+  db: Database,
+  remote: SyncRPC,
+  backend: string | undefined,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (readWatermark(db, "pushOwed", backend) === 0) return;
+  try {
+    await pushOnce(db, remote, backend, { signal });
+  } catch (error) {
+    signal?.throwIfAborted();
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Nothing was saved from this folder, because the saved files could not be put back in it first: ${reason}`,
+      { cause: error },
+    );
+  }
+}
+
+// Copied out of the RPC envelope, which is disposed when the pull returns.
+function withLeftBehind(
+  result: ApplyResult,
+  left: { unsavedFiles?: UnsavedFiles; unplacedFiles?: UnplacedFiles },
+): PullResult {
+  const pulled: PullResult = { ...result };
+  if (left.unsavedFiles !== undefined) {
+    const { paths, total, failed } = left.unsavedFiles;
+    pulled.unsavedFiles = { paths: [...paths], total };
+    if (failed !== undefined) pulled.unsavedFiles.failed = failed;
+  }
+  if (left.unplacedFiles !== undefined) {
+    const { paths, total } = left.unplacedFiles;
+    pulled.unplacedFiles = { paths: [...paths], total };
+  }
+  return pulled;
 }
 
 function cursorComplete(after: ChangeCursor, current: ChangeCursor): boolean {
@@ -301,7 +410,9 @@ function writeFetchCursorIfAhead(db: Database, cursor: ChangeCursor, backend?: s
 // Push every entry the local store has produced since the last
 // successful push. The wire shape mirrors pullOnce in reverse:
 // stage bytes the remote lacks, then push the entry stream.
-export async function pushOnce(db: Database, remote: SyncRPC, backend?: string): Promise<number> {
+export async function pushOnce(db: Database, remote: SyncRPC, backend?: string, options: { signal?: AbortSignal } = {}): Promise<number> {
+  const signal = options.signal;
+  signal?.throwIfAborted();
   const sincePush = readWatermark(db, "pushRev", backend);
   const localRev = currentRev(db);
   if (localRev <= sincePush) return 0;
@@ -311,6 +422,7 @@ export async function pushOnce(db: Database, remote: SyncRPC, backend?: string):
   const seenHash = new Set<string>();
   let coalesced = 0;
   for await (const e of coalesceChanges(db, { rev: sincePush, path: null })) {
+    signal?.throwIfAborted();
     coalesced++;
     // A path this remote produced and nothing changed since: shipping it
     // back could replace a newer write the remote made after we pulled.
@@ -336,7 +448,7 @@ export async function pushOnce(db: Database, remote: SyncRPC, backend?: string):
   // complement.
   const remoteHas = new Set<string>();
   if (wantedHashes.length > 0) {
-    const have = await remote.hasObjects(wantedHashes);
+    const have = await waitForSync(remote.hasObjects(wantedHashes), signal);
     for (const h of have) remoteHas.add(hex(h));
   }
   const missing = wantedHashes.filter((h) => !remoteHas.has(hex(h)));
@@ -361,27 +473,46 @@ export async function pushOnce(db: Database, remote: SyncRPC, backend?: string):
         else controller.enqueue(next.value);
       },
     });
-    await remote.pushObjects(bytesStream);
+    await waitForSync(remote.pushObjects(bytesStream), signal);
   }
 
+  let abortEntries: (() => void) | undefined;
   const entryStream = new ReadableStream<ChangeEntry>({
     start(controller) {
+      if (signal !== undefined) {
+        // Discard queued entries so a late receiver cannot apply this snapshot.
+        abortEntries = () => controller.error(signal.reason);
+        signal.addEventListener("abort", abortEntries, { once: true });
+        if (signal.aborted) {
+          abortEntries();
+          return;
+        }
+      }
       for (const e of entries) controller.enqueue(e);
       controller.close();
     },
   });
-  const response = await remote.push({ senderRev: localRev, changes: entryStream });
+  try {
+    signal?.throwIfAborted();
+    if (sincePush === 0) writeWatermark(db, "pushStarted", localRev, backend);
+    const response = await waitForSync(remote.push({ senderRev: localRev, changes: entryStream }), signal);
+    signal?.throwIfAborted();
 
-  // Cross-side invariant: the receiver must echo back a cursor that
-  // covers the rev we just claimed to push. A drift means the apply
-  // path lost data, or a stale receiver is serving an old snapshot.
-  // Tear down loudly rather than corrupt watermarks.
-  assertAppliedPushCursor(response.appliedPushCursor, { rev: localRev, path: null });
+    // Cross-side invariant: the receiver must echo back a cursor that
+    // covers the rev we just claimed to push. A drift means the apply
+    // path lost data, or a stale receiver is serving an old snapshot.
+    // Tear down loudly rather than corrupt watermarks.
+    assertAppliedPushCursor(response.appliedPushCursor, { rev: localRev, path: null });
 
-  // Local pushRev advances to the rev we observed at the start of
-  // this round. Anything written after that gets caught next tick.
-  writeWatermark(db, "pushRev", localRev, backend);
-  return entries.length;
+    // Local pushRev advances to the rev we observed at the start of
+    // this round. Anything written after that gets caught next tick.
+    writeWatermark(db, "pushRev", localRev, backend);
+    if (readWatermark(db, "pushOwed", backend) !== 0)
+      writeWatermark(db, "pushOwed", 0, backend);
+    return entries.length;
+  } finally {
+    if (abortEntries !== undefined) signal?.removeEventListener("abort", abortEntries);
+  }
 }
 
 // One full tick: pull, then push. The order matters \u2014 pulling
@@ -391,7 +522,7 @@ export async function pushOnce(db: Database, remote: SyncRPC, backend?: string):
 export async function tick(
   db: Database,
   remote: SyncRPC,
-): Promise<{ pulled: ApplyResult; pushed: number }> {
+): Promise<{ pulled: PullResult; pushed: number }> {
   const pulled = await pullOnce(db, remote);
   const pushed = await pushOnce(db, remote);
   return { pulled, pushed };
@@ -418,8 +549,11 @@ export async function reconcileWatermarks(
   db: Database,
   remote: SyncRPC,
   backend?: string,
+  signal?: AbortSignal,
 ): Promise<{ fetchRevReset: boolean; pushRevReset: boolean }> {
-  const remoteWatermarks = await remote.watermarks();
+  signal?.throwIfAborted();
+  const remoteWatermarks = await waitForSync(remote.watermarks(), signal);
+  signal?.throwIfAborted();
   const localFetchCursor = readFetchCursor(db, backend);
   const localPushRev = readWatermark(db, "pushRev", backend);
 
@@ -449,7 +583,15 @@ export async function reconcileWatermarks(
   // re-push on every reconnect.
   if (remoteWatermarks.fetchCursor.rev < localPushRev) {
     writeWatermark(db, "pushRev", 0, backend);
+    writeWatermark(db, "pushOwed", 1, backend);
     pushRevReset = true;
+  } else if (
+    localPushRev === 0 &&
+    remoteWatermarks.fetchCursor.rev < readWatermark(db, "pushStarted", backend)
+  ) {
+    // Our first push began and did not end. The remote may have died in it, and
+    // its disk may hold half of a file.
+    writeWatermark(db, "pushOwed", 1, backend);
   }
   // Either reset means the remote lost state, including paths it
   // produced; the re-baselining push must ship those too.

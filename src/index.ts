@@ -22,7 +22,7 @@ export type {
   SkippedEntry,
   SQLiteWorkspaceProviderOptions,
 } from "@cloudflare/dofs";
-export { SQLiteWorkspaceProvider } from "@cloudflare/dofs";
+export { currentRev, SQLiteWorkspaceProvider } from "@cloudflare/dofs";
 export type { BackendHandle, WorkspaceBackend } from "./backend.js";
 export { TestBackend, type TestBackendOptions } from "./backends/test.js";
 export {
@@ -105,6 +105,7 @@ export {
   Workspace,
   type WorkspaceGitFactory,
   type WorkspaceOptions,
+  type WorkspacePulled,
   type WorkspaceWriteBarrier,
   type WorkspaceRetryPendingSyncResult,
 } from "./workspace.js";

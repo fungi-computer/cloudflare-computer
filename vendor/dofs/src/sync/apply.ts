@@ -1,3 +1,4 @@
+import { isWorkspaceError } from "../errors.js";
 import { mkdir } from "../fs/mkdir.js";
 import { readOnlyRootFor } from "../fs/mount-guard.js";
 import { resolveInode } from "../fs/resolve.js";
@@ -371,8 +372,11 @@ function applyEntry(
   if (entry.kind === "delete") {
     try {
       rm(db, entry.path, { recursive: true, force: true });
-    } catch {
-      // Already gone is fine — idempotent apply.
+    } catch (error) {
+      // Already gone is no error here, and a path that may not go stays. A store
+      // that failed is one: going on would keep a deleted file for good.
+      if (!isWorkspaceError(error)) throw error;
+      console.error(`[sync] a path the other side deleted stays: ${error.code}`);
     }
   } else if (entry.kind === "dir") {
     applyDirectoryEntry(db, entry);

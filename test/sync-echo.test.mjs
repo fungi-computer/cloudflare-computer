@@ -90,3 +90,109 @@ test("an echo-only push still lets a restarted backend be detected and rebuilt",
   await pushOnce(host.db, restarted.rpc, "container");
   assert.equal(text(restarted.fs, "/log"), "1\n");
 });
+
+/** A host and backend that agree on `/log`, then a daemon that died and its successor. */
+async function diedWithHalfAFile(half = "ne") {
+  const host = peer();
+  const first = peer();
+  host.fs.writeFileSync("/log", "old\n");
+  await pushOnce(host.db, first.rpc, "local");
+  await pullOnce(host.db, first.rpc, "local");
+  host.fs.writeFileSync("/log", "new\n");
+  await pushOnce(host.db, first.rpc, "local");
+  // The daemon dies in its write. The next one fills an empty store from disk.
+  const next = peer();
+  next.fs.writeFileSync("/log", half);
+  next.fs.writeFileSync("/made-in-folder", "mine\n");
+  return { host, next };
+}
+
+for (const [what, half] of [
+  ["parts of a file", "ne"],
+  ["an empty file, as a power cut can", ""],
+])
+  test(`a pull never takes ${what} from a daemon that started over`, async () => {
+    const { host, next } = await diedWithHalfAFile(half);
+    await pullOnce(host.db, next.rpc, "local");
+    assert.equal(text(host.fs, "/log"), "new\n");
+    assert.equal(text(next.fs, "/log"), "new\n");
+    assert.equal(text(host.fs, "/made-in-folder"), "mine\n");
+    // Nothing stays blocked: a later edit there is saved as usual.
+    next.fs.writeFileSync("/log", "edited later\n");
+    await pullOnce(host.db, next.rpc, "local");
+    assert.equal(text(host.fs, "/log"), "edited later\n");
+  });
+
+test("a pull takes what a backend made before it ever had our files", async () => {
+  const host = peer();
+  host.fs.writeFileSync("/log", "old\n");
+  const container = peer();
+  container.fs.writeFileSync("/log", "made there\n");
+  await pullOnce(host.db, container.rpc, "container");
+  assert.equal(text(host.fs, "/log"), "made there\n");
+});
+
+test("a daemon that died in the very first push is owed it too", async () => {
+  const host = peer();
+  host.fs.writeFileSync("/log", "the whole saved file");
+  const { rpc } = peer();
+  const dying = {
+    hasObjects: (hashes) => rpc.hasObjects(hashes),
+    pushObjects: (objects) => rpc.pushObjects(objects),
+    push: () => Promise.reject(new Error("the daemon died")),
+  };
+  await assert.rejects(pushOnce(host.db, dying, "container"), /daemon died/u);
+  const restarted = peer();
+  restarted.fs.writeFileSync("/log", "the wh");
+  await reconcileWatermarks(host.db, restarted.rpc, "container");
+  await pullOnce(host.db, restarted.rpc, "container");
+  assert.equal(text(host.fs, "/log"), "the whole saved file");
+  assert.equal(text(restarted.fs, "/log"), "the whole saved file");
+});
+
+test("a reset push that fails saves nothing, says why, and is owed until it works", async () => {
+  const { host, next } = await diedWithHalfAFile();
+  const broken = {
+    fetchChanges: (input) => next.rpc.fetchChanges(input),
+    hasObjects: (hashes) => next.rpc.hasObjects(hashes),
+    pushObjects: (objects) => next.rpc.pushObjects(objects),
+    push: () => Promise.reject(new Error("no space for the store")),
+  };
+  for (const attempt of ["first", "second"]) {
+    await assert.rejects(
+      pullOnce(host.db, broken, "local"),
+      (error) =>
+        /could not be put back.*no space for the store/u.test(error.message) &&
+        error.cause.message === "no space for the store",
+      attempt,
+    );
+    assert.equal(text(host.fs, "/log"), "new\n", attempt);
+  }
+  // A new connection to the same daemon owes the push still.
+  await reconcileWatermarks(host.db, next.rpc, "local");
+  await pullOnce(host.db, next.rpc, "local");
+  assert.equal(text(host.fs, "/log"), "new\n");
+  assert.equal(text(next.fs, "/log"), "new\n");
+});
+
+test("a pull whose delete fails in the host's storage is not taken for done", async () => {
+  const host = peer();
+  const container = peer();
+  container.fs.writeFileSync("/gone", "old\n");
+  await pullOnce(host.db, container.rpc, "container");
+  container.fs.unlinkSync("/gone");
+  container.fs.writeFileSync("/later", "new\n");
+
+  // The storage has no room for the record of a delete.
+  host.db.run(`CREATE TRIGGER no_room BEFORE DELETE ON vfs_dirents
+    BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`);
+  await assert.rejects(
+    pullOnce(host.db, container.rpc, "container"),
+    /database or disk is full/u,
+  );
+
+  host.db.run("DROP TRIGGER no_room");
+  await pullOnce(host.db, container.rpc, "container");
+  assert.equal(host.fs.existsSync("/gone"), false);
+  assert.equal(text(host.fs, "/later"), "new\n");
+});
