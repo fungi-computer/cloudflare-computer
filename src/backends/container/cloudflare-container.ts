@@ -57,7 +57,11 @@ import {
 import { WorkspaceTransportError } from "../../transport-failure.js";
 import type { IWorkspaceContainerAPI, WorkspaceRef } from "./container-host.js";
 import { probeComputerdHealth } from "./health-probe.js";
-import { ComputerUnresponsiveError } from "./container-unresponsive.js";
+import {
+  ComputersUnavailableError,
+  ComputerUnresponsiveError,
+  refusedByHost,
+} from "./container-unresponsive.js";
 
 // What the backend's `container` factory returns: anything with
 // a getWorkspaceContainer() method — the shape withWorkspaceContainer
@@ -228,6 +232,13 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
         await host.interceptAllOutboundHttp(this.#options.workspace, this.#egressToken);
       }
     } catch (error) {
+      if (refusedByHost(error)) {
+        console.error({
+          message: "workspace.container.unsupported_host",
+          reason: describeError(error),
+        });
+        throw new ComputersUnavailableError(error);
+      }
       throw new WorkspaceTransportError(
         this.#formatStageError("egress", {
           attempt: 1,

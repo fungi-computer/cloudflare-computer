@@ -184,7 +184,11 @@ async function recordExit(
   if (generation !== state.currentGeneration) return;
   if (container.running) {
     state.exit = null;
-    console.warn({ message: "workspace.container.monitor_disconnected", running: true });
+    console.warn({
+      message: "workspace.container.monitor_disconnected",
+      running: true,
+      reason: formatExitReason(error),
+    });
     return;
   }
   const expected = state.expectedExitGeneration === generation;

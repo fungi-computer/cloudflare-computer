@@ -180,6 +180,11 @@ function machine(running, successfulLaunch = 2, exitOnProbe = false, saveWorkspa
   }).connect();
   return {
     files, savedFiles, events, connect, host,
+    refuseInterception(reason) {
+      ctx.container.interceptOutboundHttp = async () => {
+        throw new Error(reason);
+      };
+    },
     writeOnStart(path, content) { startupWrites.set(path, content); },
     failNextStart(reason, running = true) { startFailure = { reason, running }; },
     stopWithoutExit(detach = false) { ctx.container.running = false; detachedMonitor = detach; },
@@ -508,4 +513,29 @@ test("owner Restart recovers even after two failed launches without a monitor", 
   const after = await f.host().start({}, false);
   assert.notEqual(after.runtimeId, before.runtimeId);
   assert.match(after.recoveredFrom.reason, /launch denied twice/u);
+});
+
+test("a host without outbound interception says Computers are not available", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const { connect, events, host, refuseInterception } = machine(false);
+  refuseInterception("interceptOutboundHttp() is not implemented in celld");
+  const error = await connect().catch((cause) => cause);
+  assert.equal(error.message, "Computers are not available on this self-hosted setup.");
+  assert.match(error.cause.message, /not implemented in celld/u);
+  assert.deepEqual(events, ["start", "destroy"]);
+  assert.equal((await host().status()).running, false);
+});
+
+test("a lost monitor says why instead of dropping the error", async (t) => {
+  const warning = t.mock.method(console, "warn", () => {});
+  const { connect, crash } = machine(false, 1);
+  await connect().catch(() => undefined);
+  await crash("the request that started this I/O has ended", true);
+  assert.deepEqual(warning.mock.calls.at(-1).arguments, [
+    {
+      message: "workspace.container.monitor_disconnected",
+      running: true,
+      reason: "the request that started this I/O has ended",
+    },
+  ]);
 });

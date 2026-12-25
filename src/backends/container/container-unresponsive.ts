@@ -11,3 +11,17 @@ export class ComputerUnresponsiveError extends Error {
     super(message, { cause });
   }
 }
+
+/** celld's own refusal of a container feature; trying again cannot help. */
+export function refusedByHost(cause: unknown): boolean {
+  return cause instanceof Error && cause.message.includes("is not implemented in celld");
+}
+
+/** The host cannot run a Computer at all: celld has no outbound interception. */
+export class ComputersUnavailableError extends Error {
+  override readonly name = "ComputersUnavailableError";
+
+  constructor(cause: unknown) {
+    super("Computers are not available on this self-hosted setup.", { cause });
+  }
+}

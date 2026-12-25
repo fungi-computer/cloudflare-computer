@@ -29,7 +29,7 @@ import {
   getContainerLifecycle,
 } from "./container-lifecycle.js";
 import { CurrentContainerRuntimeIdentity, type ContainerRuntimeIdentity } from "./container-runtime-identity.js";
-import { ComputerUnresponsiveError } from "./container-unresponsive.js";
+import { ComputerUnresponsiveError, refusedByHost } from "./container-unresponsive.js";
 
 export type { ContainerExitInfo } from "./container-lifecycle.js";
 
@@ -325,7 +325,14 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
     const exports = (this.#ctx as unknown as { exports: Record<string, unknown> }).exports as {
       WorkspaceProxy: (opts: { props: WorkspaceRef }) => Fetcher;
     };
-    await this.#container.interceptOutboundHttp(host, exports.WorkspaceProxy({ props: ref }));
+    try {
+      await this.#container.interceptOutboundHttp(host, exports.WorkspaceProxy({ props: ref }));
+    } catch (error) {
+      // Nothing can ever reach this container, so none is left running.
+      const runtime = await this.#runtimeIdentity.get();
+      if (refusedByHost(error) && runtime !== null) await this.discardForRestart(runtime.id);
+      throw error;
+    }
   }
 
   fetchPort(port: number, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
