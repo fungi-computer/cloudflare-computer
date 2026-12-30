@@ -5,6 +5,8 @@ import {
   initializeSchema,
   SQLiteWorkspaceProvider,
 } from "../vendor/dofs/src/index.ts";
+import { rename } from "../vendor/dofs/src/fs/rename.ts";
+import { rm } from "../vendor/dofs/src/fs/rm.ts";
 import { SQLiteTestStorage } from "../vendor/dofs/src/testing.ts";
 import { createSyncServer } from "../vendor/rpc/src/server.ts";
 import {
@@ -196,3 +198,142 @@ test("a pull whose delete fails in the host's storage is not taken for done", as
   assert.equal(host.fs.existsSync("/gone"), false);
   assert.equal(text(host.fs, "/later"), "new\n");
 });
+
+const synced = async () => {
+  const host = peer();
+  host.fs.mkdirSync("/w/d", { recursive: true });
+  host.fs.writeFileSync("/w/f", "old");
+  host.fs.writeFileSync("/w/g", "old g");
+  host.fs.writeFileSync("/w/d/a", "old a");
+  return { host, container: peer() };
+};
+
+/** The backend applies what it is sent, and its answer never arrives. */
+const answerLost = (rpc) => ({
+  watermarks: () => rpc.watermarks(),
+  hasObjects: (hashes) => rpc.hasObjects(hashes),
+  pushObjects: (objects) => rpc.pushObjects(objects),
+  push: async (input) => {
+    await rpc.push(input);
+    throw new Error("connection lost");
+  },
+});
+
+for (const reconnects of [true, false])
+  for (const attempts of [1, 2])
+    test(`writes made after a first push whose answer was lost survive the pull (${String(attempts)} attempt(s), ${reconnects ? "reconnected" : "same connection"})`, async () => {
+      const { host, container } = await synced();
+      await assert.rejects(
+        pushOnce(host.db, answerLost(container.rpc), "container"),
+      );
+      host.fs.writeFileSync("/w/f", "new");
+      host.fs.unlinkSync("/w/g");
+      // The retry never reaches the backend, which still holds the first.
+      if (attempts === 2)
+        await assert.rejects(
+          pushOnce(
+            host.db,
+            {
+              ...answerLost(container.rpc),
+              push: () => Promise.reject(new Error("connection lost")),
+            },
+            "container",
+          ),
+        );
+      if (reconnects)
+        await reconcileWatermarks(host.db, container.rpc, "container");
+      await pullOnce(host.db, container.rpc, "container");
+      await pushOnce(host.db, container.rpc, "container");
+      for (const side of [host, container]) {
+        assert.equal(text(side.fs, "/w/f"), "new");
+        assert.equal(side.fs.existsSync("/w/g"), false);
+      }
+    });
+
+test("an edit pulled from a member's machine survives the hosted backend's pull", async () => {
+  const { host, container } = await synced();
+  const machine = peer();
+  await pushOnce(host.db, machine.rpc, "machine");
+  await pullOnce(host.db, machine.rpc, "machine");
+  await pushOnce(host.db, container.rpc, "container");
+  machine.fs.writeFileSync("/w/f", "member edit");
+  await pullOnce(host.db, machine.rpc, "machine");
+  await pullOnce(host.db, container.rpc, "container");
+  assert.equal(text(host.fs, "/w/f"), "member edit");
+  await pushOnce(host.db, container.rpc, "container");
+  assert.equal(text(container.fs, "/w/f"), "member edit");
+});
+
+test("a file the backend made in a folder renamed here is kept", async () => {
+  const { host, container } = await synced();
+  await pushOnce(host.db, container.rpc, "container");
+  await pullOnce(host.db, container.rpc, "container");
+  container.fs.writeFileSync("/w/d/made", "guest");
+  host.fs.renameSync("/w/d", "/w/d2");
+  await pullOnce(host.db, container.rpc, "container");
+  await pushOnce(host.db, container.rpc, "container");
+  await pullOnce(host.db, container.rpc, "container");
+  for (const side of [host, container]) {
+    assert.equal(text(side.fs, "/w/d/made"), "guest");
+    assert.equal(text(side.fs, "/w/d2/a"), "old a");
+    assert.equal(side.fs.existsSync("/w/d/a"), false);
+  }
+});
+
+test("a file the backend made again after it was deleted is kept when its folder is renamed", async () => {
+  const { host, container } = await synced();
+  await pushOnce(host.db, container.rpc, "container");
+  await pullOnce(host.db, container.rpc, "container");
+  host.fs.unlinkSync("/w/d/a");
+  await pushOnce(host.db, container.rpc, "container");
+  await pullOnce(host.db, container.rpc, "container");
+  container.fs.writeFileSync("/w/d/a", "made again");
+  host.fs.renameSync("/w/d", "/w/d2");
+  await pullOnce(host.db, container.rpc, "container");
+  await pushOnce(host.db, container.rpc, "container");
+  await pullOnce(host.db, container.rpc, "container");
+  for (const side of [host, container])
+    assert.equal(text(side.fs, "/w/d/a"), "made again");
+});
+
+const names = (fs, path) => fs.readdirSync(path).map(String).sort();
+/** Every file and folder under `/workspace`, with each file's text. */
+function tree(fs, path = "/workspace") {
+  return names(fs, path).flatMap((name) => {
+    const at = `${path}/${name}`;
+    return fs.statSync(at).isDirectory()
+      ? [`${at}/`, ...tree(fs, at)]
+      : [`${at}=${text(fs, at)}`];
+  });
+}
+
+const gone = {
+  removed: ({ db }) => rm(db, "/workspace/a", { recursive: true }),
+  renamed: ({ db }) => rename(db, "/workspace/a", "/workspace/moved"),
+};
+for (const [how, change] of Object.entries(gone)) {
+  for (const first of ["push", "pull"]) {
+    test(`a file saved here in a folder the backend ${how} converges, ${first} first`, async () => {
+      const host = peer();
+      const container = peer();
+      host.fs.mkdirSync("/workspace/a/b", { recursive: true });
+      host.fs.writeFileSync("/workspace/a/old", "old");
+      await pushOnce(host.db, container.rpc, "container");
+      await pullOnce(host.db, container.rpc, "container");
+      change(container);
+      host.fs.writeFileSync("/workspace/a/b/new", "new");
+      if (first === "pull") await pullOnce(host.db, container.rpc, "container");
+      await pushOnce(host.db, container.rpc, "container");
+      await pullOnce(host.db, container.rpc, "container");
+      assert.deepEqual(tree(host.fs), tree(container.fs));
+      assert.equal(text(container.fs, "/workspace/a/b/new"), "new");
+      assert.ok(!tree(host.fs).includes("/workspace/a/old=old"));
+      if (how === "renamed")
+        assert.equal(text(host.fs, "/workspace/moved/old"), "old");
+      // Nothing is left that a later save would trip over.
+      await pushOnce(host.db, container.rpc, "container");
+      await pullOnce(host.db, container.rpc, "container");
+      assert.deepEqual(tree(host.fs), tree(container.fs));
+    });
+  }
+}

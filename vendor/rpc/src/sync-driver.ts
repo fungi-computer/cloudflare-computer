@@ -22,6 +22,7 @@ import {
   forgetUpstreamOrigin,
   hasObjects,
   isUpstreamEcho,
+  materialiseChange,
   readFetchCursor,
   readWatermark,
   type SkippedEntry,
@@ -38,6 +39,30 @@ export interface PullResult extends ApplyResult {
   /** Pulled whole, but missing from the remote's own disk. */
   unplacedFiles?: UnplacedFiles;
 }
+
+/**
+ * Fungi local change: one step a sync made. A `full` push fills a remote that
+ * holds none of our files; its sizes are known after the remote said which
+ * chunks it already has. `complete` ends a push.
+ */
+export interface SyncProgress {
+  full: boolean;
+  doneBytes: number;
+  totalBytes: number;
+  complete?: true;
+  /**
+   * The remote now has everything and is applying it. It cannot report while
+   * it does, so the wait is sized by what it was given.
+   */
+  applying?: { bytes: number; entries: number };
+  /**
+   * The remote was asked what changed. It may walk its whole folder before it
+   * answers, and cannot report while it does.
+   */
+  scanning?: true;
+}
+
+export type OnSyncProgress = (progress: SyncProgress) => void;
 
 function hex(bytes: Uint8Array): string {
   let s = "";
@@ -128,7 +153,7 @@ export async function pullOnce(
   db: Database,
   remote: SyncRPC,
   backend?: string,
-  options: { flushOpenFiles?: true; signal?: AbortSignal } = {},
+  options: { flushOpenFiles?: true; signal?: AbortSignal; onProgress?: OnSyncProgress } = {},
 ): Promise<PullResult> {
   // Delegate to the inner implementation with retried=false. See
   // pullOnceImpl for the fetchChanges round trip, invariant check,
@@ -146,11 +171,13 @@ async function pullOnceImpl(
   remote: SyncRPC,
   backend: string | undefined,
   retried: boolean,
-  options: { flushOpenFiles?: true; signal?: AbortSignal },
+  options: { flushOpenFiles?: true; signal?: AbortSignal; onProgress?: OnSyncProgress },
 ): Promise<PullResult> {
   const signal = options.signal;
+  let announced = 0;
+  const moved = () => options.onProgress?.({ full: false, doneBytes: 0, totalBytes: announced });
   signal?.throwIfAborted();
-  await pushWhatIsOwed(db, remote, backend, signal);
+  await pushWhatIsOwed(db, remote, backend, options);
   const after = readFetchCursor(db, backend);
   const localPushRev = readWatermark(db, "pushRev", backend);
   // fetchChanges hands back the remote's currentCursor (cursor we
@@ -169,6 +196,7 @@ async function pullOnceImpl(
   // remote iterator.
   const input: Parameters<SyncRPC["fetchChanges"]>[0] = { after };
   if (options.flushOpenFiles === true) input.flushOpenFiles = true;
+  options.onProgress?.({ full: false, doneBytes: 0, totalBytes: 0, scanning: true });
   const fetchResult = await waitForSync(remote.fetchChanges(input), signal, (late) => {
     cancelSyncStream(late.stream, signal?.reason);
     maybeDispose(late);
@@ -275,6 +303,7 @@ async function pullOnceImpl(
           batch.push(value);
           if (value.kind === "file") {
             for (const c of value.chunks) {
+              announced += c.size;
               const k = hex(c.hash);
               if (!seenHash.has(k)) {
                 seenHash.add(k);
@@ -308,6 +337,7 @@ async function pullOnceImpl(
                 const { value, done } = await readSync(bytesReader, signal);
                 if (done) break;
                 stageBlob(db, value.hash, value.bytes, Date.now());
+                moved();
               }
             } finally {
               bytesReader.releaseLock();
@@ -319,6 +349,7 @@ async function pullOnceImpl(
         const batchResult = applyChangesSync(db, batch, new Map(), {
           source: "upstream",
           backend,
+          keepUnpushed: true,
         });
         const last = batch[batch.length - 1];
         // Cursor advancement intentionally happens after applyChanges()
@@ -327,6 +358,7 @@ async function pullOnceImpl(
         // because alreadyApplied() drops entries whose live state
         // already matches.
         writeFetchCursorIfAhead(db, { rev: last.rev, path: last.path }, backend);
+        moved();
         totalApplied += batchResult.applied;
         if (batchResult.skipped.length > 0) {
           for (const s of batchResult.skipped) totalSkipped.push(s);
@@ -360,11 +392,12 @@ async function pushWhatIsOwed(
   db: Database,
   remote: SyncRPC,
   backend: string | undefined,
-  signal: AbortSignal | undefined,
+  options: { signal?: AbortSignal; onProgress?: OnSyncProgress },
 ): Promise<void> {
   if (readWatermark(db, "pushOwed", backend) === 0) return;
+  const { signal, onProgress } = options;
   try {
-    await pushOnce(db, remote, backend, { signal });
+    await pushOnce(db, remote, backend, { signal, onProgress });
   } catch (error) {
     signal?.throwIfAborted();
     const reason = error instanceof Error ? error.message : String(error);
@@ -407,15 +440,39 @@ function writeFetchCursorIfAhead(db: Database, cursor: ChangeCursor, backend?: s
   }
 }
 
+// Fungi local change: a file is sent with every folder above it, and the folders
+// go first. The remote may have removed or renamed one since we last pulled, and
+// would then refuse the file on every later push. A folder it still holds is
+// dropped there, unchanged.
+function withFolders(db: Database, entries: ChangeEntry[]): ChangeEntry[] {
+  const folders = new Map<string, ChangeEntry>();
+  for (const entry of entries) {
+    if (entry.kind === "delete") continue;
+    const parts = entry.path.split("/");
+    for (let end = 2; end < parts.length; end++) {
+      const path = parts.slice(0, end).join("/");
+      if (folders.has(path)) continue;
+      const folder = materialiseChange(db, path);
+      if (folder?.kind === "dir") folders.set(path, folder);
+    }
+  }
+  // A parent's path is a prefix of its child's, so path order puts it first.
+  const ahead = [...folders.keys()].sort().map((path) => folders.get(path)!);
+  return [...ahead, ...entries.filter((entry) => !folders.has(entry.path))];
+}
+
 // Push every entry the local store has produced since the last
 // successful push. The wire shape mirrors pullOnce in reverse:
 // stage bytes the remote lacks, then push the entry stream.
-export async function pushOnce(db: Database, remote: SyncRPC, backend?: string, options: { signal?: AbortSignal } = {}): Promise<number> {
+export async function pushOnce(db: Database, remote: SyncRPC, backend?: string, options: { signal?: AbortSignal; onProgress?: OnSyncProgress } = {}): Promise<number> {
   const signal = options.signal;
   signal?.throwIfAborted();
   const sincePush = readWatermark(db, "pushRev", backend);
   const localRev = currentRev(db);
   if (localRev <= sincePush) return 0;
+  const progress: SyncProgress = { full: sincePush === 0, doneBytes: 0, totalBytes: 0 };
+  const moved = () => options.onProgress?.({ ...progress });
+  moved();
 
   const entries: ChangeEntry[] = [];
   const wantedHashes: Uint8Array[] = [];
@@ -438,7 +495,11 @@ export async function pushOnce(db: Database, remote: SyncRPC, backend?: string, 
       }
     }
   }
-  if (coalesced === 0) return 0;
+  if (coalesced === 0) {
+    options.onProgress?.({ ...progress, complete: true });
+    return 0;
+  }
+  const changes = withFolders(db, entries);
 
   // An echo-only round still pushes, with no entries, so the remote's
   // applied push cursor keeps pace with pushRev and a remote that later
@@ -452,6 +513,17 @@ export async function pushOnce(db: Database, remote: SyncRPC, backend?: string, 
     for (const h of have) remoteHas.add(hex(h));
   }
   const missing = wantedHashes.filter((h) => !remoteHas.has(hex(h)));
+  if (progress.full && options.onProgress !== undefined) {
+    for (const h of wantedHashes) {
+      const size = db.one<{ size: number }>(
+        "SELECT length(bytes) AS size FROM vfs_blob_bytes WHERE hash = ?",
+        h,
+      )?.size ?? 0;
+      progress.totalBytes += size;
+      if (remoteHas.has(hex(h))) progress.doneBytes += size;
+    }
+    moved();
+  }
 
   if (missing.length > 0) {
     const local = (function* () {
@@ -470,7 +542,11 @@ export async function pushOnce(db: Database, remote: SyncRPC, backend?: string, 
       pull(controller) {
         const next = local.next();
         if (next.done) controller.close();
-        else controller.enqueue(next.value);
+        else {
+          controller.enqueue(next.value);
+          progress.doneBytes += next.value.bytes.byteLength;
+          moved();
+        }
       },
     });
     await waitForSync(remote.pushObjects(bytesStream), signal);
@@ -488,13 +564,19 @@ export async function pushOnce(db: Database, remote: SyncRPC, backend?: string, 
           return;
         }
       }
-      for (const e of entries) controller.enqueue(e);
+      for (const e of changes) controller.enqueue(e);
       controller.close();
     },
   });
   try {
     signal?.throwIfAborted();
-    if (sincePush === 0) writeWatermark(db, "pushStarted", localRev, backend);
+    // The earliest first push still unanswered: the backend may hold no more.
+    if (sincePush === 0 && readWatermark(db, "pushStarted", backend) === 0)
+      writeWatermark(db, "pushStarted", localRev, backend);
+    options.onProgress?.({
+      ...progress,
+      applying: { bytes: progress.totalBytes, entries: changes.length },
+    });
     const response = await waitForSync(remote.push({ senderRev: localRev, changes: entryStream }), signal);
     signal?.throwIfAborted();
 
@@ -509,6 +591,7 @@ export async function pushOnce(db: Database, remote: SyncRPC, backend?: string, 
     writeWatermark(db, "pushRev", localRev, backend);
     if (readWatermark(db, "pushOwed", backend) !== 0)
       writeWatermark(db, "pushOwed", 0, backend);
+    options.onProgress?.({ ...progress, complete: true });
     return entries.length;
   } finally {
     if (abortEntries !== undefined) signal?.removeEventListener("abort", abortEntries);

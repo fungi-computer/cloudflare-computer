@@ -16,7 +16,7 @@ export interface WorkspaceWriteBarrier extends Disposable {
 
 import type { RpcStub } from "@fungi.computer/capnweb";
 import type { ShellRPC, UnplacedFiles, UnsavedFiles } from "@cloudflare/computer-rpc";
-import { pullOnce, pushOnce, reconcileWatermarks, waitForSync } from "@cloudflare/computer-rpc/driver";
+import { type OnSyncProgress, pullOnce, pushOnce, reconcileWatermarks, waitForSync } from "@cloudflare/computer-rpc/driver";
 import {
   type ApplyResult,
   Database,
@@ -123,6 +123,48 @@ export interface WorkspacePulled {
   unplacedFiles: UnplacedFiles | undefined;
 }
 
+/** One step of filling a backend that held none of the files. */
+export interface WorkspaceRestore {
+  backend: string;
+  phase: "started" | "progress" | "finished" | "failed" | "stalled";
+  doneBytes: number;
+  totalBytes: number;
+  elapsedMs: number;
+}
+
+interface WorkspaceRestoreState {
+  doneBytes: number;
+  totalBytes: number;
+}
+
+/** The slowest a sync may average before it is given up. */
+const slowestBytesPerSecond = 512 * 1024;
+const transferMs = (bytes: number) => (bytes / slowestBytesPerSecond) * 1000;
+
+/**
+ * The most one push or pull may take: 10 minutes, and 1s for each 512 KiB of it,
+ * or longer where the wait for its apply ends later (see `applyLimitMs`).
+ */
+function syncLimitMs(totalBytes: number): number {
+  return 600_000 + transferMs(totalBytes);
+}
+
+/**
+ * How long a backend may be silent while it applies a full push: 5 minutes,
+ * 1s for each 512 KiB and 20ms for each entry.
+ */
+function applyLimitMs(stallMs: number, applying: { bytes: number; entries: number }): number {
+  return Math.max(stallMs, 300_000) + transferMs(applying.bytes) + applying.entries * 20;
+}
+
+/** A sync that stopped moving, or outlasted what its size allows. */
+export class WorkspaceRestoreStalledError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkspaceRestoreStalledError";
+  }
+}
+
 export interface WorkspaceOptions {
   // Local store backing this Workspace. In a Durable Object, pass
   // `ctx.storage`; in tests, pass a SQLiteTestStorage from
@@ -172,6 +214,19 @@ export interface WorkspaceOptions {
    * fails the pull.
    */
   onPulled?: (pull: WorkspacePulled) => void;
+
+  /**
+   * Told as a full push fills a backend that holds none of the files. A restore
+   * that moves nothing for `restoreStallMs` is abandoned as `stalled` and fails
+   * with {@link WorkspaceRestoreStalledError}. It must not throw.
+   */
+  onRestore?: (restore: WorkspaceRestore) => void;
+  restoreStallMs?: number;
+  /**
+   * Which backends are ours to fill and to give up on. Another, such as a
+   * member's own machine, is synced with no restore and no limit. Default: all.
+   */
+  restorable?: (backend: string) => boolean;
 
   // Optional git client factory. Omit it to keep the default
   // Workspace graph free of isomorphic-git; pass createGitClient()
@@ -267,6 +322,13 @@ export class Workspace {
   readonly #defaultBackendId: string | undefined;
   readonly #observer: WorkspaceObserver;
   readonly #onPulled: WorkspaceOptions["onPulled"];
+  readonly #onRestore: WorkspaceOptions["onRestore"];
+  readonly #restoreStallMs: number;
+  readonly #restorable: (backend: string) => boolean;
+  readonly #applyingUntil = new Map<string, number>();
+  readonly #restores = new Map<string, WorkspaceRestoreState>();
+  readonly #restoreWaiters = new Map<string, Set<() => void>>();
+  readonly #syncProgressedAt = new Map<string, number>();
   readonly #now: () => number;
   readonly #retryScheduler: SyncRetryScheduler | undefined;
   readonly #retryInitialDelayMs: number;
@@ -388,6 +450,9 @@ export class Workspace {
     this.#defaultBackendId = registered[0]?.id;
     this.#observer = options.observer ?? noopObserver;
     this.#onPulled = options.onPulled;
+    this.#onRestore = options.onRestore;
+    this.#restoreStallMs = options.restoreStallMs ?? 120_000;
+    this.#restorable = options.restorable ?? (() => true);
     this.#mounts = buildMountRegistry(options.mounts, {
       sessionId: options.sessionId,
       vfs: () => this.provider(),
@@ -624,7 +689,8 @@ export class Workspace {
             // keep calling push() unconditionally without paying
             // for it.
             if (handle.sync === "none") return 0;
-            return pushOnce(this.#db, handle.rpc.sync, resolvedId, options);
+            return this.#watchSync(resolvedId, handle, options.signal, (watched) =>
+              pushOnce(this.#db, handle.rpc.sync, resolvedId, watched));
           }, "always", options.signal);
         },
         (span, outcome) => {
@@ -633,6 +699,163 @@ export class Workspace {
       ),
       options.signal,
     );
+  }
+
+  /** How far the restore of backend `id` is; null when none runs. */
+  restoring(id: string): Readonly<{ doneBytes: number; totalBytes: number }> | null {
+    const restore = this.#restores.get(id);
+    return restore === undefined ? null : { ...restore };
+  }
+
+  /**
+   * Resolves once a restore of `id` runs, at once when one already does. A
+   * caller that only wants the saved files races its sync against this: a
+   * backend being filled from them holds nothing newer. `waited` ends the
+   * caller's interest, after which the promise never settles.
+   */
+  whenRestoring(id: string, waited: AbortSignal): Promise<void> {
+    if (this.#restores.has(id)) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const waiters = this.#restoreWaiters.get(id) ?? new Set<() => void>();
+      this.#restoreWaiters.set(id, waiters.add(resolve));
+      waited.addEventListener("abort", () => waiters.delete(resolve), {
+        once: true,
+      });
+    });
+  }
+
+  /**
+   * When a sync with `id` last moved anything; 0 if none has. While the backend
+   * applies what it was given, and within the time that may take, it is now.
+   */
+  syncProgressedAt(id: string): number {
+    const now = this.#now();
+    return (this.#applyingUntil.get(id) ?? 0) > now ? now : (this.#syncProgressedAt.get(id) ?? 0);
+  }
+
+  #storeSize(): { bytes: number; entries: number } {
+    return this.#db.one<{ bytes: number; entries: number }>(
+      "SELECT COALESCE(SUM(size), 0) AS bytes, COUNT(*) AS entries FROM vfs_nodes",
+    ) ?? { bytes: 0, entries: 0 };
+  }
+
+  /** Resolves once every sync already asked of `id` has ended. */
+  settled(id: string): Promise<void> {
+    return Promise.resolve(this.#mutationTails.get(id)).then(() => undefined);
+  }
+
+  // Run one push or pull, recording what it moves. It ends after the stall
+  // time without moving, and on a restorable backend it may also take no longer
+  // than its size allows (see `syncLimitMs`). Either ends the call and drops
+  // the connection, so the next one reconciles with what the backend really
+  // holds and sends only what it lacks.
+  async #watchSync<T>(
+    id: string,
+    handle: BackendHandle,
+    signal: AbortSignal | undefined,
+    run: (watched: { signal?: AbortSignal; onProgress?: OnSyncProgress }) => Promise<T>,
+  ): Promise<T> {
+    const restorable = this.#restorable(id);
+    const stall = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let restore: WorkspaceRestoreState | undefined;
+    const startedAt = this.#now();
+    let ceiling: ReturnType<typeof setTimeout> | undefined;
+    let ceilingAt = 0;
+    let promisedUntil = 0;
+    // Re-armed as the size becomes known. It never ends the wait already
+    // promised to an applying backend, which also counts its entries.
+    const limit = (totalBytes: number) => {
+      const at = Math.max(startedAt + syncLimitMs(totalBytes), promisedUntil);
+      if (at === ceilingAt) return;
+      ceilingAt = at;
+      clearTimeout(ceiling);
+      const allowed = at - startedAt;
+      ceiling = setTimeout(() => {
+        stall.abort(new WorkspaceRestoreStalledError(
+          `syncing files with the Computer took longer than ${String(Math.round(allowed / 60_000))} minutes`,
+        ));
+      }, Math.max(0, at - this.#now()));
+    };
+    if (restorable) limit(0);
+    let quiet = this.#restoreStallMs;
+    // A member's own machine is only dropped for going quiet.
+    const watch = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        stall.abort(new WorkspaceRestoreStalledError(
+          `${restore === undefined ? "syncing files with" : "restoring files to"} the Computer made no progress for ${String(Math.round(quiet / 1000))}s`,
+        ));
+      }, quiet);
+    };
+    const report = (phase: WorkspaceRestore["phase"]) => {
+      if (restore === undefined) return;
+      this.#onRestore?.({
+        backend: id,
+        phase,
+        doneBytes: restore.doneBytes,
+        totalBytes: restore.totalBytes,
+        elapsedMs: this.#now() - startedAt,
+      });
+    };
+    const end = (phase: "finished" | "failed" | "stalled") => {
+      clearTimeout(timer);
+      this.#applyingUntil.delete(id);
+      if (restore === undefined) return;
+      if (this.#restores.get(id) === restore) this.#restores.delete(id);
+      report(phase);
+      restore = undefined;
+    };
+    const onProgress: OnSyncProgress = (progress) => {
+      this.#syncProgressedAt.set(id, this.#now());
+      if (stall.signal.aborted) return;
+      // A silent step is sized by what was sent, or by all we hold while the
+      // backend walks its folder, as a member's machine and an on-box VM do.
+      const scanning = progress.scanning === true;
+      const applying = scanning ? this.#storeSize() : progress.applying;
+      quiet = applying === undefined
+        ? this.#restoreStallMs
+        : applyLimitMs(this.#restoreStallMs, applying);
+      // A hosted backend's walk is waited for but is not progress: a save of a
+      // frozen one still ends in its own time.
+      if (applying === undefined || (scanning && restorable)) this.#applyingUntil.delete(id);
+      else this.#applyingUntil.set(id, this.#now() + quiet);
+      if (applying !== undefined) promisedUntil = this.#now() + quiet;
+      watch();
+      if (restorable) limit(progress.totalBytes);
+      if (!restorable || !progress.full) return;
+      const begins = restore === undefined;
+      if (restore === undefined) {
+        if (progress.complete === true) return;
+        restore = { doneBytes: 0, totalBytes: 0 };
+        this.#restores.set(id, restore);
+      }
+      restore.doneBytes = progress.doneBytes;
+      restore.totalBytes = progress.totalBytes;
+      if (progress.complete === true) return end("finished");
+      report(begins ? "started" : "progress");
+      if (begins) {
+        for (const begun of this.#restoreWaiters.get(id) ?? []) begun();
+        this.#restoreWaiters.delete(id);
+      }
+    };
+    try {
+      watch();
+      return await run({
+        signal: signal === undefined ? stall.signal : AbortSignal.any([signal, stall.signal]),
+        onProgress,
+      });
+    } catch (cause) {
+      if (stall.signal.aborted) {
+        end("stalled");
+        await this.#invalidateHandle(id, handle);
+      } else end("failed");
+      throw cause;
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(ceiling);
+      this.#applyingUntil.delete(id);
+    }
   }
 
   /** Hold guest filesystem mutations until teardown or a refused checkpoint releases the capability. */
@@ -763,7 +986,8 @@ export class Workspace {
             assertExecutionRuntime("post-command sync", expectedRuntimeId, handle.runtimeId);
           }
           if (handle.sync === "none") return { applied: 0, skipped: [] };
-          const result = await pullOnce(this.#db, handle.rpc.sync, resolvedId, options);
+          const result = await this.#watchSync(resolvedId, handle, options.signal, (watched) =>
+            pullOnce(this.#db, handle.rpc.sync, resolvedId, { ...options, ...watched }));
           this.#onPulled?.({
             backend: resolvedId,
             runtimeId: handle.runtimeId,
@@ -1250,7 +1474,8 @@ export class Workspace {
         async () => {
           if (resolvedId === undefined || this.#moduleBackendsById.has(resolvedId)) return 0;
           if (handle.sync === "none") return 0;
-          return pushOnce(this.#db, handle.rpc.sync, resolvedId);
+          return this.#watchSync(resolvedId, handle, undefined, (watched) =>
+            pushOnce(this.#db, handle.rpc.sync, resolvedId, watched));
         },
         (span, outcome) => {
           if (outcome.ok) span.setAttribute("workspace.sync.pushed", outcome.value);

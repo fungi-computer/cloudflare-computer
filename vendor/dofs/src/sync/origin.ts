@@ -1,7 +1,9 @@
 import type { Database } from "../storage.js";
 import type { ChangeEntry } from "./changes.js";
 import { pathsOf } from "./paths.js";
-import { DEFAULT_BACKEND_ID } from "./watermarks.js";
+import { resolveInode } from "../fs/resolve.js";
+import { canonicalizePath } from "../path.js";
+import { DEFAULT_BACKEND_ID, readWatermark } from "./watermarks.js";
 
 // Upstream origin: which backend produced a path's current state.
 //
@@ -73,6 +75,78 @@ export function isUpstreamEcho(
       entry.path,
     ) === entry.rev
   );
+}
+
+/**
+ * Botanical local change. Whether applying `entry`, which `backend` offers,
+ * would undo a write made here that `backend` has not been sent: at its path,
+ * at a parent that is no longer a folder, or, where it removes or replaces a
+ * folder, anywhere inside that folder. A file the backend made in a folder
+ * removed or renamed here undoes nothing.
+ */
+export function isSupersededByHost(
+  db: Database,
+  entry: ChangeEntry,
+  backend: string = DEFAULT_BACKEND_ID,
+): boolean {
+  // What the backend is known to have; while its first push is unanswered,
+  // what that push may have given it.
+  const pushed =
+    readWatermark(db, "pushRev", backend) || readWatermark(db, "pushStarted", backend);
+  // A backend that never had our files made what it holds on its own.
+  if (pushed === 0) return false;
+  // Written since then by anyone but this backend. What another backend gave us
+  // counts: this one has not seen it.
+  const unpushed = (path: string, rev: number) =>
+    rev > pushed &&
+    db.scalar<number>(
+      "SELECT 1 FROM _vfs_upstream_origin WHERE backend = ? AND path = ? AND rev = ?",
+      backend,
+      path,
+      rev,
+    ) === undefined;
+  const removed = (path: string) =>
+    db.scalar<number>(
+      "SELECT MAX(rev) FROM vfs_changes WHERE path = ? AND op = 'delete'",
+      path,
+    ) ?? 0;
+  const at = (path: string) => {
+    const node = resolveInode(db, path, { followSymlinks: false });
+    const rev =
+      node === null
+        ? removed(path)
+        : (db.scalar<number>("SELECT rev FROM vfs_nodes WHERE inode = ?", node.inode) ?? 0);
+    return { node, rev };
+  };
+
+  const { parts, path } = canonicalizePath(entry.path);
+  for (let i = 1; i < parts.length; i++) {
+    const parent = `/${parts.slice(0, i).join("/")}`;
+    const { node, rev } = at(parent);
+    if (node?.type === "dir") continue;
+    // Unless this file was removed here since that push, removing its folder
+    // did not remove it: the backend made it, or made it again.
+    if (node === null && entry.kind !== "delete" && !unpushed(path, removed(path))) return false;
+    return unpushed(parent, rev);
+  }
+  const here = at(path);
+  if (unpushed(path, here.rev)) return true;
+  if (here.node?.type !== "dir" || entry.kind === "dir") return false;
+  const inside = db.all<{ path: string; rev: number }>(
+    `WITH RECURSIVE inside(inode, path) AS (
+       SELECT ?, ?
+       UNION ALL
+       SELECT d.child_inode, inside.path || '/' || d.name
+         FROM vfs_dirents d JOIN inside ON d.parent_inode = inside.inode
+     )
+     SELECT inside.path AS path, n.rev AS rev
+       FROM inside JOIN vfs_nodes n ON n.inode = inside.inode
+      WHERE n.rev > ?`,
+    here.node.inode,
+    path,
+    pushed,
+  );
+  return inside.some((row) => unpushed(row.path, row.rev));
 }
 
 /** Forget what `backend` produced once it is known to have lost that state. */

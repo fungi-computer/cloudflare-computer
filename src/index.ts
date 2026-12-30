@@ -106,6 +106,8 @@ export {
   type WorkspaceGitFactory,
   type WorkspaceOptions,
   type WorkspacePulled,
+  type WorkspaceRestore,
+  WorkspaceRestoreStalledError,
   type WorkspaceWriteBarrier,
   type WorkspaceRetryPendingSyncResult,
 } from "./workspace.js";

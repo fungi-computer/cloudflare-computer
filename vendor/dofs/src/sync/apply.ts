@@ -14,7 +14,7 @@ import { stageBlob } from "./blobs.js";
 import type { ChangeEntry } from "./changes.js";
 import { computeManifestHash } from "./manifests.js";
 import { parentIsSymlink } from "./paths.js";
-import { recordUpstreamOrigin } from "./origin.js";
+import { isSupersededByHost, recordUpstreamOrigin } from "./origin.js";
 import { currentRev } from "./watermarks.js";
 
 // One container-side change that landed under a read-only mount and
@@ -69,6 +69,11 @@ export interface ApplyOptions {
   // which is fine for the container backend the package shipped
   // with first.
   backend?: string;
+  // Botanical local change. Set by a puller: an entry that would replace or
+  // remove a write made here and not yet pushed to `backend` is dropped, and
+  // the next push carries ours there. A push receiver leaves it off, where
+  // the sender's version wins.
+  keepUnpushed?: true;
 }
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
@@ -343,6 +348,7 @@ export function applyChangesSync(
       });
       continue;
     }
+    if (options.keepUnpushed === true && isSupersededByHost(db, entry, options.backend)) continue;
     if (throughSymlink(db, entry) === "skip") {
       applied++;
       continue;
@@ -380,14 +386,36 @@ function applyEntry(
     }
   } else if (entry.kind === "dir") {
     applyDirectoryEntry(db, entry);
-  } else if (entry.kind === "symlink") {
-    removeReplaceableFinalEntry(db, entry.path, "symlink");
-    symlink(db, entry.target, entry.path, () => entry.mtime);
   } else {
-    bytes = applyFileEntry(db, entry, objects);
+    // A folder renamed or removed here still holds what the backend made in it.
+    if (options.keepUnpushed === true) restoreParents(db, entry);
+    bytes = applyLeafEntry(db, entry, objects);
   }
   if (options.source === "upstream") recordUpstreamOrigin(db, before, options.backend);
   return bytes;
+}
+
+function restoreParents(
+  db: Database,
+  entry: Exclude<ChangeEntry, { kind: "delete" }>,
+): void {
+  const { parts } = canonicalizePath(entry.path);
+  const parent = `/${parts.slice(0, -1).join("/")}`;
+  if (resolveInode(db, parent, { followSymlinks: false }) === null)
+    mkdir(db, parent, { mode: 0o755, recursive: true }, () => entry.mtime);
+}
+
+function applyLeafEntry(
+  db: Database,
+  entry: Exclude<ChangeEntry, { kind: "delete" | "dir" }>,
+  objects: Map<string, Uint8Array>,
+): number {
+  if (entry.kind === "symlink") {
+    removeReplaceableFinalEntry(db, entry.path, "symlink");
+    symlink(db, entry.target, entry.path, () => entry.mtime);
+    return 0;
+  }
+  return applyFileEntry(db, entry, objects);
 }
 
 // Link a file entry to staged chunks without loading payload bytes.

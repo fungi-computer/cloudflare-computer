@@ -24,7 +24,7 @@ import type { Database } from "../storage.js";
 // consistent.
 // pushOwed — 1 while a backend that had our changes has started over and
 // has not been sent them again; a pull waits for that push.
-// pushStarted — the rev of the first push we began, whether or not it ended.
+// pushStarted — the rev of the first push we ever began, ended or not.
 export type WatermarkKey = "pushRev" | "pushOwed" | "pushStarted";
 
 export const DEFAULT_BACKEND_ID = "default";
