@@ -153,7 +153,12 @@ export async function pullOnce(
   db: Database,
   remote: SyncRPC,
   backend?: string,
-  options: { flushOpenFiles?: true; signal?: AbortSignal; onProgress?: OnSyncProgress } = {},
+  options: {
+    flushOpenFiles?: true;
+    signal?: AbortSignal;
+    onProgress?: OnSyncProgress;
+    keepUnpushed?: boolean;
+  } = {},
 ): Promise<PullResult> {
   // Delegate to the inner implementation with retried=false. See
   // pullOnceImpl for the fetchChanges round trip, invariant check,
@@ -171,7 +176,7 @@ async function pullOnceImpl(
   remote: SyncRPC,
   backend: string | undefined,
   retried: boolean,
-  options: { flushOpenFiles?: true; signal?: AbortSignal; onProgress?: OnSyncProgress },
+  options: Parameters<typeof pullOnce>[3] & object,
 ): Promise<PullResult> {
   const signal = options.signal;
   let announced = 0;
@@ -349,7 +354,7 @@ async function pullOnceImpl(
         const batchResult = applyChangesSync(db, batch, new Map(), {
           source: "upstream",
           backend,
-          keepUnpushed: true,
+          keepUnpushed: options.keepUnpushed ?? true,
         });
         const last = batch[batch.length - 1];
         // Cursor advancement intentionally happens after applyChanges()

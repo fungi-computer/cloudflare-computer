@@ -224,7 +224,8 @@ export interface WorkspaceOptions {
   restoreStallMs?: number;
   /**
    * Which backends are ours to fill and to give up on. Another, such as a
-   * member's own machine, is synced with no restore and no limit. Default: all.
+   * member's own machine, is synced with no restore and no limit, and a pull
+   * takes its version over a write not yet pushed to it. Default: all.
    */
   restorable?: (backend: string) => boolean;
 
@@ -987,7 +988,12 @@ export class Workspace {
           }
           if (handle.sync === "none") return { applied: 0, skipped: [] };
           const result = await this.#watchSync(resolvedId, handle, options.signal, (watched) =>
-            pullOnce(this.#db, handle.rpc.sync, resolvedId, { ...options, ...watched }));
+            pullOnce(this.#db, handle.rpc.sync, resolvedId, {
+              ...options,
+              ...watched,
+              // A member's own machine wins a file changed on both sides.
+              keepUnpushed: this.#restorable(resolvedId),
+            }));
           this.#onPulled?.({
             backend: resolvedId,
             runtimeId: handle.runtimeId,

@@ -73,7 +73,7 @@ export interface ApplyOptions {
   // remove a write made here and not yet pushed to `backend` is dropped, and
   // the next push carries ours there. A push receiver leaves it off, where
   // the sender's version wins.
-  keepUnpushed?: true;
+  keepUnpushed?: boolean;
 }
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
