@@ -23,6 +23,7 @@ export type {
   SQLiteWorkspaceProviderOptions,
 } from "@cloudflare/dofs";
 export { currentRev, SQLiteWorkspaceProvider } from "@cloudflare/dofs";
+export { pathsOf as workspacePathsOf } from "../vendor/dofs/src/sync/paths.js";
 export type { BackendHandle, WorkspaceBackend } from "./backend.js";
 export { TestBackend, type TestBackendOptions } from "./backends/test.js";
 export {
