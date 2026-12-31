@@ -293,9 +293,7 @@ export type ThinkWorkspaceFilesystem = Pick<
 
 export type WorkspaceGitFactory = GitClientFactory;
 
-const GIT_NOT_CONFIGURED_MESSAGE =
-  "Workspace git is not configured. Import createGitClient from " +
-  "@cloudflare/computer/git and pass createGitClient() as WorkspaceOptions.git.";
+const GIT_NOT_CONFIGURED_MESSAGE = "use bash for git";
 
 const DISABLED_GIT_CLIENT = new Proxy(
   {},
