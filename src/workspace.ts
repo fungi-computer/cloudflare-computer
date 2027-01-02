@@ -215,9 +215,6 @@ export interface WorkspaceOptions {
    */
   onPulled?: (pull: WorkspacePulled) => void;
 
-  /** Awaited after a complete push, including empty restores, for that exact runtime. */
-  onPushed?: (push: Pick<WorkspacePulled, "backend" | "runtimeId">) => Promise<void>;
-
   /**
    * Told as a full push fills a backend that holds none of the files. A restore
    * that moves nothing for `restoreStallMs` is abandoned as `stalled` and fails
@@ -324,7 +321,6 @@ export class Workspace {
   readonly #defaultBackendId: string | undefined;
   readonly #observer: WorkspaceObserver;
   readonly #onPulled: WorkspaceOptions["onPulled"];
-  readonly #onPushed: WorkspaceOptions["onPushed"];
   readonly #onRestore: WorkspaceOptions["onRestore"];
   readonly #restoreStallMs: number;
   readonly #restorable: (backend: string) => boolean;
@@ -453,7 +449,6 @@ export class Workspace {
     this.#defaultBackendId = registered[0]?.id;
     this.#observer = options.observer ?? noopObserver;
     this.#onPulled = options.onPulled;
-    this.#onPushed = options.onPushed;
     this.#onRestore = options.onRestore;
     this.#restoreStallMs = options.restoreStallMs ?? 120_000;
     this.#restorable = options.restorable ?? (() => true);
@@ -693,10 +688,8 @@ export class Workspace {
             // keep calling push() unconditionally without paying
             // for it.
             if (handle.sync === "none") return 0;
-            const pushed = await this.#watchSync(resolvedId, handle, options.signal, (watched) =>
+            return this.#watchSync(resolvedId, handle, options.signal, (watched) =>
               pushOnce(this.#db, handle.rpc.sync, resolvedId, watched));
-            await this.#onPushed?.({ backend: resolvedId, runtimeId: handle.runtimeId });
-            return pushed;
           }, "always", options.signal);
         },
         (span, outcome) => {
@@ -1485,10 +1478,8 @@ export class Workspace {
         async () => {
           if (resolvedId === undefined || this.#moduleBackendsById.has(resolvedId)) return 0;
           if (handle.sync === "none") return 0;
-          const pushed = await this.#watchSync(resolvedId, handle, undefined, (watched) =>
+          return this.#watchSync(resolvedId, handle, undefined, (watched) =>
             pushOnce(this.#db, handle.rpc.sync, resolvedId, watched));
-          await this.#onPushed?.({ backend: resolvedId, runtimeId: handle.runtimeId });
-          return pushed;
         },
         (span, outcome) => {
           if (outcome.ok) span.setAttribute("workspace.sync.pushed", outcome.value);

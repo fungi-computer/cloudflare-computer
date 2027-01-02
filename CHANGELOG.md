@@ -1,5 +1,11 @@
 # @cloudflare/computer
 
+## 0.2.1-fungi.23
+
+### Patch Changes
+
+- Release the reverted Workspace implementation under a fresh fork version instead of reusing an already-published version.
+
 ## 0.2.1-fungi.3
 
 ### Patch Changes
