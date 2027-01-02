@@ -34,6 +34,7 @@ import {
 } from "./artifacts/index.js";
 import type { AssetsClient } from "./assets/index.js";
 import type { BackendHandle, WorkspaceBackend } from "./backend.js";
+import { guestAnswers, type AnswerWithin, type GuestAnswer } from "./guest-answer.js";
 import { ExecutionRuntimeTracker, SqlExecutionRuntimeStore } from "./execution-runtime-tracker.js";
 import type { GitClient, GitClientFactory, GitIdentity } from "./git/index.js";
 import { MountIndex } from "./mounts/index.js";
@@ -166,6 +167,8 @@ export class WorkspaceRestoreStalledError extends Error {
 }
 
 export interface WorkspaceOptions {
+  /** Required for protocol work; filesystem-only Workspaces need no answer owner. */
+  answerWithin?: AnswerWithin;
   // Local store backing this Workspace. In a Durable Object, pass
   // `ctx.storage`; in tests, pass a SQLiteTestStorage from
   // @cloudflare/dofs/testing. The constructor opens a
@@ -322,6 +325,7 @@ export class Workspace {
   readonly #observer: WorkspaceObserver;
   readonly #onPulled: WorkspaceOptions["onPulled"];
   readonly #onRestore: WorkspaceOptions["onRestore"];
+  readonly #answerGuest: GuestAnswer;
   readonly #restoreStallMs: number;
   readonly #restorable: (backend: string) => boolean;
   readonly #applyingUntil = new Map<string, number>();
@@ -369,6 +373,7 @@ export class Workspace {
   readonly #moduleHandles = new Map<string, WorkspaceModuleBackendHandle>();
   readonly #connectingModuleHandles = new Map<string, Promise<WorkspaceModuleBackendHandle>>();
   #connectionGeneration = 0;
+  #connectionWait = new AbortController();
   #runtime: WorkspaceRuntime | undefined;
   #readyPromise: Promise<void> | undefined;
   // Per-backend FIFOs that serialize mutating entry points (push,
@@ -390,6 +395,7 @@ export class Workspace {
   declare readonly stat?: ThinkWorkspaceCompatibility["stat"];
 
   constructor(options: WorkspaceOptions) {
+    this.#answerGuest = guestAnswers(options.answerWithin);
     this.#now = options.now ?? Date.now;
     this.#retryScheduler = options.retryScheduler;
     this.#retryInitialDelayMs = positiveRetryOption(
@@ -650,6 +656,19 @@ export class Workspace {
     return new WorkspaceStub(this);
   }
 
+  /** A protocol answer, not the host's assertion that its VM is running. */
+  async check(id: string, options: { signal?: AbortSignal } = {}): Promise<void> {
+    const signal = options.signal === undefined
+      ? this.#connectionWait.signal
+      : AbortSignal.any([options.signal, this.#connectionWait.signal]);
+    await this.#runWithReconnect(id, "check", async (handle) => {
+      await this.#answerGuest(
+        () => handle.rpc.sync.watermarks(),
+        signal,
+      );
+    }, "always", signal);
+  }
+
   // Sync the local store with a configured backend.
   //
   // push() ships everything the host has written since the last
@@ -754,10 +773,14 @@ export class Workspace {
     signal: AbortSignal | undefined,
     run: (watched: { signal?: AbortSignal; onProgress?: OnSyncProgress }) => Promise<T>,
   ): Promise<T> {
+    signal = signal === undefined
+      ? this.#connectionWait.signal
+      : AbortSignal.any([signal, this.#connectionWait.signal]);
     const restorable = this.#restorable(id);
     const stall = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let restore: WorkspaceRestoreState | undefined;
+    let finished = false;
     const startedAt = this.#now();
     let ceiling: ReturnType<typeof setTimeout> | undefined;
     let ceilingAt = 0;
@@ -806,8 +829,8 @@ export class Workspace {
       restore = undefined;
     };
     const onProgress: OnSyncProgress = (progress) => {
+      if (finished || signal?.aborted || stall.signal.aborted) return;
       this.#syncProgressedAt.set(id, this.#now());
-      if (stall.signal.aborted) return;
       // A silent step is sized by what was sent, or by all we hold while the
       // backend walks its folder, as a member's machine and an on-box VM do.
       const scanning = progress.scanning === true;
@@ -840,10 +863,10 @@ export class Workspace {
     };
     try {
       watch();
-      return await run({
-        signal: signal === undefined ? stall.signal : AbortSignal.any([signal, stall.signal]),
-        onProgress,
-      });
+      const watched = signal === undefined
+        ? stall.signal
+        : AbortSignal.any([signal, stall.signal]);
+      return await waitForSync(run({ signal: watched, onProgress }), watched);
     } catch (cause) {
       if (stall.signal.aborted) {
         end("stalled");
@@ -851,6 +874,7 @@ export class Workspace {
       } else end("failed");
       throw cause;
     } finally {
+      finished = true;
       clearTimeout(timer);
       clearTimeout(ceiling);
       this.#applyingUntil.delete(id);
@@ -860,7 +884,7 @@ export class Workspace {
   /** Hold guest filesystem mutations until teardown or a refused checkpoint releases the capability. */
   async blockWrites(id: string, signal: AbortSignal): Promise<WorkspaceWriteBarrier> {
     signal.throwIfAborted();
-    const handle = await this.#handleFor(id);
+    const handle = await this.#handleFor(id, signal);
     signal.throwIfAborted();
     if (handle.sync === "none") throw new Error("This Computer cannot pause file writes safely");
     const disconnect = () => {
@@ -871,9 +895,17 @@ export class Workspace {
     signal.addEventListener("abort", disconnect, { once: true });
     let barrier: RpcStub<Disposable> | undefined;
     try {
-      const snapshot = await handle.rpc.sync.fetchChanges({ holdWrites: true });
+      const snapshot = await this.#answerGuest(
+        () => handle.rpc.sync.fetchChanges({ holdWrites: true }),
+        signal,
+        undefined,
+        (late) => {
+          late.writeBarrier?.[Symbol.dispose]();
+          void late.stream.cancel().catch(() => undefined);
+        },
+      );
       barrier = snapshot.writeBarrier;
-      await snapshot.stream.cancel();
+      await this.#answerGuest(() => snapshot.stream.cancel(), signal);
       if (barrier === undefined)
         throw new Error("This Computer did not confirm that file writes are paused; Restart was refused");
       signal.throwIfAborted();
@@ -1046,7 +1078,7 @@ export class Workspace {
     this.#handles.delete(id);
     this.#shells.delete(id);
     this.#commandHandles.delete(id);
-    const closing = handle.close().catch(() => undefined);
+    const closing = this.#answerGuest(() => handle.close()).catch(() => undefined);
     this.#disconnecting.set(id, closing);
     try {
       await closing;
@@ -1069,15 +1101,24 @@ export class Workspace {
     policy: BackendRetryPolicy = "always",
     signal?: AbortSignal,
   ): Promise<T> {
+    signal = signal === undefined
+      ? this.#connectionWait.signal
+      : AbortSignal.any([signal, this.#connectionWait.signal]);
     let firstError: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
       let handle: BackendHandle | undefined;
       try {
         signal?.throwIfAborted();
         handle = await this.#handleFor(id, signal);
-        return await op(handle);
+        signal.throwIfAborted();
+        return await waitForSync(op(handle), signal);
       } catch (error) {
         signal?.throwIfAborted();
+        if (this.#answerGuest.timedOut(error)) {
+          if (handle !== undefined) void this.#invalidateHandle(id, handle);
+          // A missing acknowledgement does not prove a command did not run.
+          throw error;
+        }
         if (!isWorkspaceTransportFailure(error)) {
           if (firstError !== undefined && (error as { code?: unknown })?.code === "EEXEC_LOST") {
             throw Object.assign(
@@ -1136,6 +1177,9 @@ export class Workspace {
     fn: (resolvedId: string | undefined) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
+    signal = signal === undefined
+      ? this.#connectionWait.signal
+      : AbortSignal.any([signal, this.#connectionWait.signal]);
     const resolved = this.#resolveBackendId(id);
     const slot = resolved ?? "";
     const tail = this.#mutationTails.get(slot) ?? Promise.resolve();
@@ -1173,6 +1217,8 @@ export class Workspace {
     // awaiting so a subsequent ready() / exec sees an empty slate
     // and rebuilds against fresh handles.
     this.#connectionGeneration += 1;
+    this.#connectionWait.abort(new Error("Workspace connection closed."));
+    this.#connectionWait = new AbortController();
     const handles = [...this.#handles.values()];
     const moduleHandles = [...this.#moduleHandles.values()];
     this.#handles.clear();
@@ -1187,7 +1233,7 @@ export class Workspace {
       ...disconnecting,
       ...[...handles, ...moduleHandles].map(async (h) => {
         try {
-          await h.close?.();
+          await this.#answerGuest(async () => { await h.close?.(); });
         } catch {
           // close() is best-effort; a transport that's already
           // gone shouldn't take the workspace down with it.
@@ -1330,7 +1376,7 @@ export class Workspace {
     }
     const generation = this.#connectionGeneration;
     let promise!: Promise<BackendHandle>;
-    promise = (async () => {
+    promise = this.#answerGuest(async (setupSignal) => {
       let handle: BackendHandle | undefined;
       try {
         // The Workspace owns this shared connect; a caller owns only its wait.
@@ -1338,9 +1384,11 @@ export class Workspace {
           this.#observer,
           "workspace.connect",
           { "workspace.backend.id": id, "workspace.backend.type": backend.type },
-          () => backend.connect({ db: this.#db, fs: this.#fs,
+          () => waitForSync(backend.connect({ db: this.#db, fs: this.#fs,
             git: this.#gitFactory ? this.git : DISABLED_GIT_CLIENT,
-            artifacts: this.#artifacts }),
+            artifacts: this.#artifacts }), setupSignal, (late) => {
+              void this.#answerGuest(() => late.close()).catch(() => undefined);
+            }),
         );
         if (generation !== this.#connectionGeneration) {
           throw new Error(`Workspace closed while backend ${JSON.stringify(id)} was connecting.`);
@@ -1353,7 +1401,7 @@ export class Workspace {
         // A backend that declares sync: "none" has no remote store
         // to reconcile against; skip the pass entirely.
         if (handle.sync !== "none") {
-          await reconcileWatermarks(this.#db, handle.rpc.sync, id);
+          await reconcileWatermarks(this.#db, handle.rpc.sync, id, setupSignal);
         }
         if (generation !== this.#connectionGeneration) {
           throw new Error(`Workspace closed while backend ${JSON.stringify(id)} was connecting.`);
@@ -1383,11 +1431,11 @@ export class Workspace {
         // backend may still cache it internally. Close it so the next
         // connect attempt cannot return the same broken session.
         if (handle !== undefined && this.#handles.get(id) !== handle) {
-          await handle.close().catch(() => undefined);
+          await this.#answerGuest(() => handle!.close()).catch(() => undefined);
         }
         throw error;
       }
-    })().finally(() => {
+    }, this.#connectionWait.signal, this.#restoreStallMs).finally(() => {
       // Always drop this in-flight entry so a failed connect can be
       // retried, without deleting a newer connection started after close().
       if (this.#connecting.get(id) === promise) this.#connecting.delete(id);
@@ -1405,6 +1453,7 @@ export class Workspace {
   #shellFor(id: string): CommandExecutor {
     const cached = this.#shells.get(id);
     if (cached !== undefined) return cached;
+    const lifetime = this.#connectionWait.signal;
     const dispatch = (input: Parameters<ShellRPC["exec"]>[0]) =>
       this.#runWithReconnect(
         id,
@@ -1420,41 +1469,54 @@ export class Workspace {
               { cause: error },
             );
           }
-          const envelope = await spawnShell(handle.rpc.shell, input, this.#observer);
+          lifetime.throwIfAborted();
+          const envelope = await this.#answerGuest(
+            () => spawnShell(handle.rpc.shell, input, this.#observer),
+            lifetime,
+            undefined,
+            maybeDispose,
+          );
           return {
             pushed,
             envelope: wrapShellEnvelope(
+              this.#answerGuest,
               envelope,
               (error) => this.#onShellError(id, handle, error),
               handle.runtimeId,
+              input.timeoutMs,
+              this.#connectionWait.signal,
             ),
           };
         },
         "pre-dispatch",
+        lifetime,
       );
-    const getDispatch = (input: Parameters<ShellRPC["getExec"]>[0] & { runtimeId?: string }) =>
-      this.#runShellEnvelope(
+    const getDispatch = (input: Parameters<ShellRPC["getExec"]>[0] & { runtimeId?: string }) => {
+      lifetime.throwIfAborted();
+      return this.#runShellEnvelope(
         id,
         "shell.getExec",
         (shell) => shell.getExec({ id: input.id, after: input.after }),
         "always",
         { executionId: input.id, runtimeId: input.runtimeId },
       );
+    };
     const rpc: ShellRPC = {
       exec: async (input) => (await dispatch(input)).envelope,
       getExec: (input) => getDispatch(input),
       killExec: (input) =>
-        this.#runWithReconnect(id, "shell.killExec", (handle) => handle.rpc.shell.killExec(input)),
+        this.#runWithReconnect(id, "shell.killExec", (handle) =>
+          this.#answerGuest(() => handle.rpc.shell.killExec(input), lifetime), "always", lifetime),
       disposeExec: (input) =>
         this.#runWithReconnect(id, "shell.disposeExec", (handle) =>
-          handle.rpc.shell.disposeExec(input),
-        ),
+          this.#answerGuest(() => handle.rpc.shell.disposeExec(input), lifetime),
+        "always", lifetime),
     };
     const shell = new CommandExecutor(
       rpc,
       {
-        push: () => this.push(id),
-        pull: (runtimeId) => this.#pullForExec(id, runtimeId),
+        push: () => { lifetime.throwIfAborted(); return this.push(id); },
+        pull: (runtimeId) => { lifetime.throwIfAborted(); return this.#pullForExec(id, runtimeId); },
         onPullPending: (_error, runtimeId) => this.#schedulePendingSync(id, runtimeId),
       },
       this.#observer,
@@ -1502,11 +1564,14 @@ export class Workspace {
         if (expected !== undefined) {
           assertExecutionRuntime(expected.executionId, expected.runtimeId, handle.runtimeId);
         }
-        const envelope = await op(handle.rpc.shell);
+        const envelope = await this.#answerGuest(() => op(handle.rpc.shell), this.#connectionWait.signal, undefined, maybeDispose);
         return wrapShellEnvelope(
+          this.#answerGuest,
           envelope,
           (error) => this.#onShellError(id, handle, error),
           handle.runtimeId,
+          undefined,
+          this.#connectionWait.signal,
         );
       },
       policy,
@@ -1522,7 +1587,7 @@ export class Workspace {
   ): Promise<void> {
     return this.#runWithReconnect(id, operation, async (handle) => {
       assertExecutionRuntime(executionId, runtimeId, handle.runtimeId);
-      await op(handle.rpc.shell);
+      await this.#answerGuest(() => op(handle.rpc.shell), this.#connectionWait.signal);
     });
   }
 
@@ -1549,7 +1614,7 @@ export class Workspace {
   // operation against an old handle can't clobber a newer one that
   // a concurrent reconnect already installed.
   #onShellError(id: string, handle: BackendHandle, error: unknown): void {
-    if (!isWorkspaceTransportFailure(error)) return;
+    if (!isWorkspaceTransportFailure(error) && !this.#answerGuest.timedOut(error)) return;
     void this.#invalidateHandle(id, handle);
   }
 }
@@ -1574,18 +1639,24 @@ function assertExecutionRuntime(
 // forwarding that disposal releases the real remote envelope exactly
 // once.
 function wrapShellEnvelope(
+  answerGuest: GuestAnswer,
   envelope: Awaited<ReturnType<ShellRPC["exec"]>>,
   onError: (error: unknown) => void,
   runtimeId?: string,
+  timeoutMs = 600_000,
+  signal?: AbortSignal,
 ): Awaited<ReturnType<ShellRPC["exec"]>> & { runtimeId?: string } {
   let disposed = false;
+  const lifetime = new AbortController();
+  const ended = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
   const wrapped = {
     id: envelope.id,
     runtimeId,
-    events: watchStreamForTransportError(envelope.events, onError),
+    events: watchStreamForTransportError(answerGuest, envelope.events, onError, Math.max(30_000, timeoutMs), ended),
     [Symbol.dispose]() {
       if (disposed) return;
       disposed = true;
+      lifetime.abort(new Error("Command stream disposed."));
       maybeDispose(envelope);
     },
   };
@@ -1598,26 +1669,30 @@ function wrapShellEnvelope(
 // matching the invalidation the shell router used to install around a
 // command handle's result().
 function watchStreamForTransportError<T>(
+  answerGuest: GuestAnswer,
   events: ReadableStream<T>,
   onError: (error: unknown) => void,
+  timeoutMs: number,
+  signal: AbortSignal,
 ): ReadableStream<T> {
   const reader = events.getReader();
   return new ReadableStream<T>({
     async pull(controller) {
       try {
-        const { value, done } = await reader.read();
+        const { value, done } = await answerGuest(() => reader.read(), signal, timeoutMs);
         if (done) {
           controller.close();
           return;
         }
         controller.enqueue(value);
       } catch (error) {
+        void answerGuest(() => reader.cancel(error)).catch(() => undefined);
         onError(error);
         controller.error(error);
       }
     },
     async cancel(reason) {
-      await reader.cancel(reason);
+      await answerGuest(() => reader.cancel(reason));
     },
   });
 }

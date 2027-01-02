@@ -16,23 +16,29 @@
 // exactly once if ping rejects; the heartbeat then stops on its own
 // so a dead transport doesn't accumulate failures.
 
+import { guestAnswers, type AnswerWithin } from "./guest-answer.js";
+
 export interface HeartbeatOptions {
+  answerWithin: AnswerWithin;
   intervalMs: number;
   ping: () => Promise<unknown>;
   onFailure: (error: Error) => void;
 }
 
 export function startHeartbeat(options: HeartbeatOptions): () => void {
+  const answerGuest = guestAnswers(options.answerWithin);
   const { intervalMs, ping, onFailure } = options;
   let stopped = false;
+  let pending = false;
   const timer = setInterval(() => {
-    if (stopped) return;
-    ping().catch((error) => {
+    if (stopped || pending) return;
+    pending = true;
+    answerGuest(ping).catch((error) => {
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
       onFailure(error instanceof Error ? error : new Error(String(error)));
-    });
+    }).finally(() => { pending = false; });
   }, intervalMs);
   return () => {
     if (stopped) return;

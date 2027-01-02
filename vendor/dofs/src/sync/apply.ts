@@ -476,7 +476,7 @@ function assertChunkSize(actual: number, declared: number, hash: Uint8Array, pat
 }
 
 // Compare an entry against the local node graph. Returns true when
-// the entry would be a no-op apply: the manifest hash (files), mode
+// the entry would be a no-op apply: manifest hash + mode (files), mode
 // (dirs), or mode + symlink target (symlinks) already matches.
 function alreadyApplied(db: Database, entry: Exclude<ChangeEntry, { kind: "delete" }>): boolean {
   if (parentIsSymlink(db, entry.path)) return false;
@@ -484,7 +484,8 @@ function alreadyApplied(db: Database, entry: Exclude<ChangeEntry, { kind: "delet
   if (live === null) return false;
 
   if (entry.kind === "file") {
-    if (live.type !== "file") return false;
+    if (live.type !== "file" || (live.mode & 0o7777) !== (entry.mode & 0o7777))
+      return false;
     const row = db.one<{ manifest_hash: Uint8Array | null }>(
       "SELECT manifest_hash FROM vfs_nodes WHERE inode = ?",
       live.inode,

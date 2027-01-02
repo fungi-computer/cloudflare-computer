@@ -42,6 +42,12 @@ which-typed-array 1.1.24 for 1.1.22).
 
 Fork changes to behavior:
 
+- File-mode sync: `vendor/dofs/src/sync/apply.ts` treats a regular-file change
+  as already applied only when its permission bits and content manifest both
+  match. Previously it discarded chmod-only changes with unchanged bytes.
+- File-mode writes: `vendor/dofs/src/fs/writeFile.ts` retains an existing
+  file's mode when a byte replacement does not request another mode, matching
+  positional writes. New-file defaults are unchanged.
 - Worker-shell writes: `WorkspaceFsAdapter` honors just-bash's write and
   append encodings, preserving binary command output through redirects.
 - Worker-shell state: `ShellWorker` reports the shell's final `cwd` and
@@ -62,3 +68,7 @@ Fork changes to behavior:
   (`packages/cordyceps/upstream/PROVENANCE.md`). `test/sync-links.test.mjs`.
 - Container readiness retries replace only a generation that has never been healthy.
   A failed reconnect preserves the running generation for owner recovery.
+- Guest protocol answers use the embedding host's injected answerWithin owner.
+  A peer ignoring cancellation cannot hold a waiting Start forever; late
+  connections and protocol resources are released without replaying commands.
+  Sync keeps its progress watchdog rather than a fixed transfer deadline.

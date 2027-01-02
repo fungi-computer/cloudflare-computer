@@ -2,9 +2,65 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { registerHooks } from "node:module";
 import { probeComputerdHealth } from "../src/backends/container/health-probe.ts";
+import { startHeartbeat } from "../src/heartbeat.ts";
+import { waitForSync } from "../vendor/rpc/src/sync-driver.ts";
+import { guestAnswers } from "../src/guest-answer.ts";
 
-const options = { port: 8080, path: "/health", timeoutMs: 1_000 };
+// A controlled embedding host, not a second production deadline owner.
+// Computer's real-Workspace tests exercise the production Cairn composition.
+async function answerWithin(limit, call) {
+  const deadline = new AbortController();
+  const signal = limit.signal
+    ? AbortSignal.any([limit.signal, deadline.signal])
+    : deadline.signal;
+  const timer = setTimeout(() => {
+    deadline.abort(Object.assign(new Error(limit.note), { name: "TestDeadlineError" }));
+  }, limit.ms);
+  try {
+    return await waitForSync(call(signal), signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const options = { answerWithin, port: 8080, path: "/health", timeoutMs: 1_000 };
 const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+test("protocol work without a host answer owner refuses before asking the peer", async () => {
+  let calls = 0;
+  await assert.rejects(guestAnswers()(() => {
+    calls++;
+    return Promise.resolve();
+  }), /requires the host's answerWithin/u);
+  assert.equal(calls, 0);
+});
+
+test("the boundary preserves its host's deadline error and owns its classification", async () => {
+  const deadline = new AbortController();
+  const failure = new Error("host deadline");
+  const answer = guestAnswers((_limit, call) => call(deadline.signal));
+  const waiting = assert.rejects(
+    answer(() => new Promise(() => undefined)),
+    (cause) => cause === failure,
+  );
+  deadline.abort(failure);
+  await waiting;
+  assert.equal(answer.timedOut(failure), true);
+  assert.equal(answer.timedOut(new Error("host deadline")), false);
+});
+
+test("an owner's Stop is not classified as an unanswered peer", async () => {
+  const owner = new AbortController();
+  const failure = new Error("owner stopped");
+  const answer = guestAnswers((limit, call) => call(limit.signal));
+  const waiting = assert.rejects(
+    answer(() => new Promise(() => undefined), owner.signal),
+    (cause) => cause === failure,
+  );
+  owner.abort(failure);
+  await waiting;
+  assert.equal(answer.timedOut(failure), false);
+});
 
 test("readiness consumes the daemon GET response before becoming healthy", async () => {
   let controller;
@@ -87,11 +143,51 @@ test("the existing deadline signal bounds the readiness request", async () => {
       },
       { ...options, timeoutMs: 1 },
     ),
-    (cause) => cause instanceof DOMException && cause.name === "TimeoutError",
+    (cause) => cause.name === "TestDeadlineError" && /Your Computer does not answer/u.test(cause.message),
   );
   await new Promise((resolve) => setTimeout(resolve, 10));
   await refused;
   assert.equal(signal.aborted, true);
+});
+
+for (const stage of ["request", "body"]) {
+  test(`our readiness wait ends when the ${stage} ignores cancellation`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const waiting = assert.rejects(probeComputerdHealth({
+      fetchPort: () => stage === "request"
+        ? new Promise(() => undefined)
+        : Promise.resolve(new Response(new ReadableStream())),
+    }, options), { name: "TestDeadlineError" });
+    await flush();
+    t.mock.timers.tick(options.timeoutMs);
+    await waiting;
+  });
+}
+
+test("one unanswered heartbeat ends the transport, without accumulating pings", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let calls = 0;
+  const failures = [];
+  const stop = startHeartbeat({
+    answerWithin,
+    intervalMs: 10,
+    ping: () => { calls++; return new Promise(() => undefined); },
+    onFailure: (cause) => failures.push(cause),
+  });
+  try {
+    t.mock.timers.tick(10);
+    await flush();
+    t.mock.timers.tick(29_999);
+    await flush();
+    assert.equal(calls, 1);
+    assert.equal(failures.length, 0);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(failures[0].name, "TestDeadlineError");
+    t.mock.timers.tick(60_000);
+    assert.equal(calls, 1);
+    assert.equal(failures.length, 1);
+  } finally { stop(); }
 });
 
 const hooks = registerHooks({
@@ -173,6 +269,7 @@ function machine(running, successfulLaunch = 2, exitOnProbe = false, saveWorkspa
     },
   });
   const connect = () => new CloudflareContainerBackend({
+    answerWithin,
     container: () => ({ getWorkspaceContainer: host }),
     workspace: { binding: "COMPUTER", id: "fixture" },
     connectTimeoutMs: 800,
@@ -439,6 +536,7 @@ test("a cold backend refuses before calling a destructive host restart", async (
     markHealthy: async () => undefined,
   };
   const backend = new CloudflareContainerBackend({
+    answerWithin,
     container: () => ({ getWorkspaceContainer: () => host }),
     workspace: { binding: "COMPUTER", id: "cold-fixture" },
     connectTimeoutMs: 60,

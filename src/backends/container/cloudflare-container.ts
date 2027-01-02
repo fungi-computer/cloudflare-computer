@@ -49,6 +49,7 @@ import { newWebSocketRpcSession, type RpcStub } from "@fungi.computer/capnweb";
 
 import type { BackendHandle, WorkspaceBackend } from "../../backend.js";
 import { startHeartbeat } from "../../heartbeat.js";
+import { guestAnswers, type AnswerWithin, type GuestAnswer } from "../../guest-answer.js";
 import {
   WORKSPACE_EGRESS_TOKEN_HEADER,
   WORKSPACE_EGRESS_URL_HEADER,
@@ -73,6 +74,7 @@ export interface ContainerHostHolder {
 }
 
 export interface CloudflareContainerBackendOptions {
+  answerWithin: AnswerWithin;
   // Resolves the container host to drive on each connect(). Called
   // anew per dial so a pool-backed factory can re-pick. Returning
   // a Promise is supported for pickers that consult external state
@@ -144,6 +146,7 @@ const DEFAULT_HEALTH_RETRY_INITIAL_DELAY_MS = 250;
 const DEFAULT_HEALTH_RETRY_MAX_DELAY_MS = 2_000;
 
 export class CloudflareContainerBackend implements WorkspaceBackend {
+  readonly #answerGuest: GuestAnswer;
   readonly type = "cloudflare-container";
   readonly id: string;
 
@@ -168,10 +171,12 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
   #handle: BackendHandle | undefined;
 
   constructor(options: CloudflareContainerBackendOptions) {
+    this.#answerGuest = guestAnswers(options.answerWithin);
     this.id = options.id ?? "container-shell";
     this.#egress = options.egress ?? { mode: "none" };
     this.#egressToken = this.#egress.mode === "http-gateway" ? crypto.randomUUID() : undefined;
     this.#options = {
+      answerWithin: options.answerWithin,
       container: options.container,
       workspace: options.workspace,
       containerEnv: options.containerEnv,
@@ -295,6 +300,7 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
 
     if (this.#options.heartbeatIntervalMs > 0) {
       stopHeartbeat = startHeartbeat({
+        answerWithin: this.#options.answerWithin,
         intervalMs: this.#options.heartbeatIntervalMs,
         ping: () => (stub as unknown as WorkspaceRPC).sync.watermarks(),
         onFailure: () => {
@@ -445,6 +451,7 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
     while (Date.now() < deadline) {
       try {
         await probeComputerdHealth(host, {
+          answerWithin: this.#options.answerWithin,
           port: this.#options.containerPort,
           path: "/health",
           timeoutMs: Math.min(
@@ -485,34 +492,36 @@ export class CloudflareContainerBackend implements WorkspaceBackend {
   }
 
   async #postConnect(host: IWorkspaceContainerAPI, deadline: number): Promise<void> {
-    const remaining = Math.max(0, deadline - Date.now());
-    let res: Response;
+    const remaining = Math.max(1, deadline - Date.now());
     try {
-      res = await host.fetchPort(this.#options.containerPort, "http://container/connect", {
+      await this.#answerGuest(async (signal) => {
+        try {
+        const response = await host.fetchPort(this.#options.containerPort, "http://container/connect", {
         method: "POST",
+        signal,
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           url: `http://${this.#options.egressHost}`,
           healthTimeoutMs: remaining,
         }),
-      });
+        });
+        // Consume error bodies under the same limit too.
+        if (!response.ok) throw new WorkspaceTransportError(
+          `CloudflareContainerBackend(${this.id}) [stage=connect]: POST /connect returned ${response.status}: ${await response.text()}`,
+        );
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof WorkspaceTransportError) throw error;
+          throw new WorkspaceTransportError(
+            `CloudflareContainerBackend(${this.id}) [stage=connect]: POST /connect failed: ${describeError(error)}`,
+            { cause: error },
+          );
+        }
+      }, undefined, remaining);
     } catch (error) {
       this.#rejectUpgrade?.(error);
       this.#clearUpgrade();
-      throw new WorkspaceTransportError(
-        `CloudflareContainerBackend(${this.id}) [stage=connect]: POST /connect failed: ${describeError(error)}`,
-        { cause: error },
-      );
-    }
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      const cause = new Error(`/connect ${res.status}`);
-      this.#rejectUpgrade?.(cause);
-      this.#clearUpgrade();
-      throw new WorkspaceTransportError(
-        `CloudflareContainerBackend(${this.id}) [stage=connect]: POST /connect returned ${res.status}: ${body}`,
-        { cause },
-      );
+      throw error;
     }
   }
 

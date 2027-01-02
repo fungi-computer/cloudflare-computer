@@ -155,7 +155,7 @@ interface ChunkRef {
 }
 
 type WriteTarget =
-  | { kind: "existing"; inode: number; canonicalPath: string }
+  | { kind: "existing"; inode: number; mode: number; canonicalPath: string }
   | { kind: "create"; parentInode: number; leafName: string; canonicalPath: string };
 
 interface DirectWriteTarget {
@@ -261,8 +261,8 @@ function resolveWriteTarget(
       throw createWorkspaceError("EEXIST", `path exists: ${canonical}`, canonical);
     }
 
-    const node = db.one<{ type: "file" | "dir" | "symlink"; link_target: string | null }>(
-      "SELECT type, link_target FROM vfs_nodes WHERE inode = ?",
+    const node = db.one<{ type: "file" | "dir" | "symlink"; mode: number; link_target: string | null }>(
+      "SELECT type, mode, link_target FROM vfs_nodes WHERE inode = ?",
       direct.existingInode,
     );
     if (node === undefined) {
@@ -279,6 +279,7 @@ function resolveWriteTarget(
       return {
         kind: "existing",
         inode: direct.existingInode,
+        mode: node.mode,
         canonicalPath: direct.canonicalPath,
       };
     }
@@ -349,7 +350,6 @@ async function writeFileStreaming(
   // orphan blob rows that gc() then has to reap. Resolve both lexical and
   // effective paths so a symlink cannot defer an EROFS failure until commit.
   resolveWriteTarget(db, parts, canonical, options);
-  const mode = (options.mode ?? 0o644) & 0o7777;
   const mtime = now();
 
   const chunkRefs: Array<{ hash: Uint8Array; size: number }> = [];
@@ -398,7 +398,7 @@ async function writeFileStreaming(
     flush(carry);
   }
 
-  linkStagedChunksSync(db, canonical, parts, chunkRefs, { ...options, mode }, mtime);
+  linkStagedChunksSync(db, canonical, parts, chunkRefs, options, mtime);
 }
 
 // Reject a chunk list that positional reads could not address.
@@ -438,9 +438,9 @@ export function linkStagedChunksSync(
 ): void {
   assertNotReadOnly(db, canonical);
   assertChunkWindows(chunkRefs, canonical);
-  const mode = (options.mode ?? 0o644) & 0o7777;
   db.transactionSync(() => {
     const target = resolveWriteTarget(db, parts, canonical, options);
+    const mode = (options.mode ?? (target.kind === "existing" ? target.mode : 0o644)) & 0o7777;
     const inode = target.kind === "existing" ? target.inode : insertFileNode(db, mode, mtime);
     if (target.kind === "existing") {
       db.run("DELETE FROM vfs_chunks WHERE inode = ?", inode);
@@ -1194,11 +1194,11 @@ export function writeFileSync(
     throw createWorkspaceError("EISDIR", "cannot write to the root directory", canonical);
   }
   assertNotReadOnly(db, canonical);
-  const mode = (options.mode ?? 0o644) & 0o7777;
   const mtime = now();
 
   db.transactionSync(() => {
     const target = resolveWriteTarget(db, parts, canonical, options);
+    const mode = (options.mode ?? (target.kind === "existing" ? target.mode : 0o644)) & 0o7777;
     const inode = target.kind === "existing" ? target.inode : insertFileNode(db, mode, mtime);
     if (target.kind === "existing") {
       // Replace the existing representation. Orphaned blobs (if any)
@@ -1249,11 +1249,11 @@ export function writeFileRangesSync(
     throw createWorkspaceError("EISDIR", "cannot write to the root directory", canonical);
   }
   assertNotReadOnly(db, canonical);
-  const mode = (options.mode ?? 0o644) & 0o7777;
   const ranges = normalizeRanges(dirtyRanges, bytes.byteLength);
   const mtime = now();
   db.transactionSync(() => {
     const target = resolveWriteTarget(db, parts, canonical, options);
+    const mode = (options.mode ?? (target.kind === "existing" ? target.mode : 0o644)) & 0o7777;
     const inode = target.kind === "existing" ? target.inode : insertFileNode(db, mode, mtime);
     let oldChunks: ChunkRef[] = [];
     if (target.kind === "existing") {

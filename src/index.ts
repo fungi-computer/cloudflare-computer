@@ -15,6 +15,7 @@
 // TestBackend stays on the main entry because it's a thin
 // test-only fake with no payload.
 
+export type { AnswerWithin } from "./guest-answer.js";
 export type {
   ApplyResult,
   DurableObjectStorageLike,
